@@ -92,7 +92,6 @@ All three credentials (`API_ID`, `API_HASH`, and `BOT_TOKEN`) are required. Keep
 | `JOBS_DIR` | `/data/jobs` |
 | `TEMP_DIR` | `/data/temp` |
 | `STATE_PATH` | `/data/state.json` |
-| `SESSION_PATH` | `/data/telegram_bot` |
 | `MAX_FILE_SIZE_MB` | `2048` |
 | `MAX_OUTPUT_SIZE_MB` | `2000` |
 | `MAX_IMAGES_PER_PDF` | `2000` |

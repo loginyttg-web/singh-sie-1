@@ -11,12 +11,16 @@ from pathlib import Path
 
 from config import JOBS_DIR, MAX_FILE_SIZE_BYTES, MAX_IMAGES_PER_PDF, PROGRESS_UPDATE_EVERY, ADMIN_IDS
 from services import file_state as state
+from services.inflight import downloading
 from keyboards.menus import home_keyboard, pdf_job_keyboard
 from services.file_validation import message_file_info, is_supported_image, validate_image_file
 from services.ui import human_size, pdf_dashboard_text, edit_message_safe
 from handlers.rename_handler import receive_rename_file
 
 log = logging.getLogger(__name__)
+
+# Download several photos of one batch at once instead of one after another.
+_DOWNLOAD_SLOTS = asyncio.Semaphore(6)
 
 
 async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_locks) -> bool:
@@ -93,8 +97,10 @@ async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_
         folder = Path(job.get("folder") or (JOBS_DIR / f"job_{job_id}"))
         folder.mkdir(parents=True, exist_ok=True)
         destination = folder / f"msg_{int(event.message.id):010d}_{uuid.uuid4().hex[:8]}{ext}"
-        try:
-            downloaded = await client.download_media(event.message, file=str(destination))
+    try:
+        async with downloading(user_id):
+            async with _DOWNLOAD_SLOTS:
+                downloaded = await client.download_media(event.message, file=str(destination))
             if not downloaded:
                 raise RuntimeError("Telegram did not return a downloaded image path.")
             downloaded_path = Path(str(downloaded))
@@ -112,37 +118,38 @@ async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_
                 await client.send_message(chat_id, f"⚠️ Skipped invalid image <code>{int(event.message.id)}</code>. {reason or ''}")
                 return True
 
-            size_bytes = destination.stat().st_size
-            if size_bytes > MAX_FILE_SIZE_BYTES:
-                destination.unlink(missing_ok=True)
-                await client.send_message(chat_id, f"⛔ Image exceeds configured limit ({human_size(size_bytes)}). It was not added.")
-                return True
+            async with user_locks.setdefault(user_id, asyncio.Lock()):
+                size_bytes = destination.stat().st_size
+                if size_bytes > MAX_FILE_SIZE_BYTES:
+                    destination.unlink(missing_ok=True)
+                    await client.send_message(chat_id, f"⛔ Image exceeds configured limit ({human_size(size_bytes)}). It was not added.")
+                    return True
 
-            inserted = state.add_job_photo(
-                job_id, int(event.message.id), str(destination), info["original_name"], size_bytes
-            )
-            if not inserted:
-                destination.unlink(missing_ok=True)
-                return True
-
-            count = state.count_job_photos(job_id)
-            fresh = state.get_job(job_id) or job
-            # Edit one persistent dashboard rather than replying to every image.
-            if count == 1 or count % PROGRESS_UPDATE_EVERY == 0:
-                await edit_message_safe(
-                    client,
-                    int(fresh["chat_id"]),
-                    fresh.get("status_message_id"),
-                    pdf_dashboard_text(fresh, count, int(fresh.get("total_input_bytes") or 0)),
-                    pdf_job_keyboard("collecting"),
+                inserted = state.add_job_photo(
+                    job_id, int(event.message.id), str(destination), info["original_name"], size_bytes
                 )
-            log.info("Added image %s to PDF job %s (%s total)", event.message.id, job_id, count)
-        except Exception as exc:
-            log.exception("Could not add image to PDF job %s", job_id)
-            destination.unlink(missing_ok=True)
-            await client.send_message(
-                chat_id,
-                f"❌ Could not download this image: {html.escape(str(exc)[:250])}",
-                buttons=pdf_job_keyboard("collecting"),
-            )
+                if not inserted:
+                    destination.unlink(missing_ok=True)
+                    return True
+
+                count = state.count_job_photos(job_id)
+                fresh = state.get_job(job_id) or job
+                # Edit one persistent dashboard rather than replying to every image.
+                if count == 1 or count % PROGRESS_UPDATE_EVERY == 0:
+                    await edit_message_safe(
+                        client,
+                        int(fresh["chat_id"]),
+                        fresh.get("status_message_id"),
+                        pdf_dashboard_text(fresh, count, int(fresh.get("total_input_bytes") or 0)),
+                        pdf_job_keyboard("collecting"),
+                    )
+                log.info("Added image %s to PDF job %s (%s total)", event.message.id, job_id, count)
+    except Exception as exc:
+        log.exception("Could not add image to PDF job %s", job_id)
+        destination.unlink(missing_ok=True)
+        await client.send_message(
+            chat_id,
+            f"❌ Could not download this image: {html.escape(str(exc)[:250])}",
+            buttons=pdf_job_keyboard("collecting"),
+        )
     return True

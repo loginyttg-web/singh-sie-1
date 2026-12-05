@@ -20,7 +20,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("file-tools-bot")
 
-# In-memory session: no SQLite session file; the bot logs in with BOT_TOKEN on each start.
+ensure_directories()
+# In-memory session: no SQLite session file. The bot logs in with BOT_TOKEN on each start.
 client = TelegramClient(StringSession(), API_ID, API_HASH, flood_sleep_threshold=60)
 user_locks: dict[int, asyncio.Lock] = {}
 job_tasks: dict[int, asyncio.Task] = {}

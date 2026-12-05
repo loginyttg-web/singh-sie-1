@@ -13,6 +13,7 @@ from config import JOBS_DIR, MAX_IMAGES_PER_PDF, MAX_OUTPUT_SIZE_BYTES, PROGRESS
 from services import file_state as state
 from keyboards.menus import home_keyboard, pdf_job_keyboard
 from services.pdf_service import create_pdf
+from services.inflight import wait_for_downloads
 from services.ui import edit_message_safe, human_size, pdf_dashboard_text
 
 log = logging.getLogger(__name__)
@@ -131,6 +132,8 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
 
     if operation == "finish":
+        # Let photos that are still downloading land in the job first.
+        await wait_for_downloads(user_id)
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] != "collecting":
