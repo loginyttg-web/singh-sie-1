@@ -5,8 +5,9 @@ import asyncio
 import logging
 
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
-from config import API_ID, API_HASH, BOT_TOKEN, SESSION_PATH, LOG_LEVEL, ensure_directories
+from config import API_ID, API_HASH, BOT_TOKEN, LOG_LEVEL, ensure_directories
 from services import file_state as state
 from handlers.start import handle_command
 from handlers.media_handler import handle_incoming_media
@@ -20,7 +21,8 @@ logging.basicConfig(
 log = logging.getLogger("file-tools-bot")
 
 ensure_directories()
-client = TelegramClient(SESSION_PATH, API_ID, API_HASH, flood_sleep_threshold=60)
+# In-memory session: no SQLite session file. The bot logs in with BOT_TOKEN on each start.
+client = TelegramClient(StringSession(), API_ID, API_HASH, flood_sleep_threshold=60)
 user_locks: dict[int, asyncio.Lock] = {}
 job_tasks: dict[int, asyncio.Task] = {}
 

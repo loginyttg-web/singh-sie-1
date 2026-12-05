@@ -43,7 +43,6 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).expanduser().reso
 JOBS_DIR = Path(os.getenv("JOBS_DIR", str(DATA_DIR / "jobs"))).expanduser().resolve()
 TEMP_DIR = Path(os.getenv("TEMP_DIR", str(DATA_DIR / "temp"))).expanduser().resolve()
 STATE_PATH = Path(os.getenv("STATE_PATH", str(DATA_DIR / "state.json"))).expanduser().resolve()
-SESSION_PATH = str(Path(os.getenv("SESSION_PATH", str(DATA_DIR / "telegram_bot"))).expanduser().resolve())
 
 MAX_FILE_SIZE_MB = _positive_int("MAX_FILE_SIZE_MB", 2048)
 MAX_OUTPUT_SIZE_MB = _positive_int("MAX_OUTPUT_SIZE_MB", 2000)
@@ -62,5 +61,4 @@ def ensure_directories() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    Path(SESSION_PATH).parent.mkdir(parents=True, exist_ok=True)
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
