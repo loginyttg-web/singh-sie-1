@@ -19,6 +19,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("file-tools-bot")
 
+ensure_directories()
 client = TelegramClient(SESSION_PATH, API_ID, API_HASH, flood_sleep_threshold=60)
 user_locks: dict[int, asyncio.Lock] = {}
 job_tasks: dict[int, asyncio.Task] = {}
