@@ -1,0 +1,17 @@
+# Secrets / Telegram session
+.env
+*.session
+*.session-journal
+
+# Runtime data
+/data/
+data/
+*.json.tmp
+jobs/
+temp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

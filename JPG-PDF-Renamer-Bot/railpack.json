@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "packages": {
+    "python": "3.12"
+  },
+  "deploy": {
+    "startCommand": "python app.py",
+    "variables": {
+      "PYTHONUNBUFFERED": "1",
+      "TZ": "UTC"
+    }
+  }
+}

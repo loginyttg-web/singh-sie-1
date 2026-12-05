@@ -1,0 +1,47 @@
+"""Clean inline keyboards used by the bot."""
+from telethon import Button
+
+
+def home_keyboard(is_admin: bool = False):
+    rows = [
+        [Button.inline("📸 JPG → PDF", b"pdf:new"), Button.inline("✏️ Rename File", b"rename:start")],
+        [Button.inline("📊 My Usage", b"usage"), Button.inline("ℹ️ Help", b"help")],
+    ]
+    if is_admin:
+        rows.append([Button.inline("🛡️ Admin Panel", b"admin")])
+    return rows
+
+
+def pdf_job_keyboard(status: str = "collecting"):
+    if status == "collecting":
+        return [
+            [Button.inline("✅ Finish & Create PDF", b"pdf:finish")],
+            [Button.inline("👀 View Job Details", b"pdf:view"), Button.inline("↩️ Remove Last Photo", b"pdf:undo")],
+            [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "failed":
+        return [
+            [Button.inline("🔁 Retry PDF", b"pdf:retry"), Button.inline("↩️ Remove Last Photo", b"pdf:undo")],
+            [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "processing":
+        return [[Button.inline("🏠 Home", b"menu:home")]]
+    return [[Button.inline("🏠 Home", b"menu:home")]]
+
+
+def rename_cancel_keyboard():
+    return [[Button.inline("❌ Cancel Rename", b"rename:cancel"), Button.inline("🏠 Home", b"menu:home")]]
+
+
+def rename_confirm_keyboard():
+    return [
+        [Button.inline("✅ Send Renamed File", b"rename:confirm")],
+        [Button.inline("✏️ Enter Another Name", b"rename:edit"), Button.inline("❌ Cancel", b"rename:cancel")],
+    ]
+
+
+def admin_keyboard():
+    return [
+        [Button.inline("📊 Refresh Stats", b"admin"), Button.inline("🧹 Cleanup Old Files", b"admin:cleanup")],
+        [Button.inline("🏠 Home", b"menu:home")],
+    ]
