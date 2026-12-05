@@ -7,6 +7,8 @@ external PDF library or database.
 from __future__ import annotations
 
 import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -17,6 +19,18 @@ _A4_LANDSCAPE = (841.8898, 595.2756)
 def _normalise_image(source: Path, destination: Path) -> tuple[Path, int, int]:
     """Rotate from EXIF, flatten transparency on white, and write an RGB JPEG."""
     with Image.open(source) as opened:
+        # Fast path: plain RGB JPEGs with no EXIF rotation are embedded as-is
+        # (no decode/re-encode), which is the common case for phone photos.
+        if (
+            opened.format == "JPEG"
+            and opened.mode == "RGB"
+            and opened.getexif().get(0x0112, 1) in (0, 1)
+        ):
+            width, height = opened.size
+            if width > 0 and height > 0:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                return destination, width, height
         opened.seek(0)  # Animated formats use their first frame.
         image = ImageOps.exif_transpose(opened.copy())
         if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
@@ -30,7 +44,7 @@ def _normalise_image(source: Path, destination: Path) -> tuple[Path, int, int]:
         if width <= 0 or height <= 0:
             raise ValueError(f"Image has invalid dimensions: {source.name}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        image.save(destination, format="JPEG", quality=92, optimize=True, progressive=False)
+        image.save(destination, format="JPEG", quality=92, optimize=False, progressive=False)
     return destination, width, height
 
 
@@ -66,14 +80,18 @@ def create_pdf(image_paths: list[str | Path], output_path: str | Path, a4: bool 
     output.parent.mkdir(parents=True, exist_ok=True)
     normalised_dir = output.parent / "normalised"
     normalised_dir.mkdir(parents=True, exist_ok=True)
-    prepared: list[tuple[Path, int, int]] = []
 
-    for index, source in enumerate(sources, start=1):
+    def _prepare(item: tuple[int, Path]) -> tuple[Path, int, int]:
+        index, source = item
         target = normalised_dir / f"page_{index:05d}.jpg"
         try:
-            prepared.append(_normalise_image(source, target))
+            return _normalise_image(source, target)
         except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
             raise ValueError(f"Could not read image {index} ({source.name}): {exc}") from exc
+
+    workers = max(1, min(4, os.cpu_count() or 1, len(sources)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        prepared = list(pool.map(_prepare, enumerate(sources, start=1)))  # keeps input order
 
     temporary_output = output.with_suffix(".building.pdf")
     object_count = 2 + len(prepared) * 3

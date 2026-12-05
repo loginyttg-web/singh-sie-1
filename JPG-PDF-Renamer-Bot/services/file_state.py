@@ -68,10 +68,7 @@ def _save(data: dict[str, Any]) -> None:
     temp = path.with_name(path.name + ".tmp")
     try:
         with temp.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            import os
-            os.fsync(handle.fileno())
+            json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
         temp.replace(path)
     except Exception:
         # The cached object may already have been mutated. Drop it so a future
