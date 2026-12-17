@@ -9,12 +9,12 @@ import uuid
 from telethon import Button
 from pathlib import Path
 
-from config import JOBS_DIR, MAX_FILE_SIZE_BYTES, MAX_IMAGES_PER_PDF, PROGRESS_UPDATE_EVERY, ADMIN_IDS
+from config import JOBS_DIR, MAX_FILE_SIZE_BYTES, MAX_IMAGES_PER_PDF, ADMIN_IDS
 from services import file_state as state
 from services.inflight import downloading
 from keyboards.menus import home_keyboard, pdf_job_keyboard, merge_keyboard
 from services.file_validation import message_file_info, is_supported_image, is_pdf_file, validate_image_file
-from services.ui import human_size, pdf_dashboard_text, edit_message_safe
+from services.ui import human_size, pdf_dashboard_text, debounced_edit
 from handlers.rename_handler import receive_rename_file
 from handlers.merge_handler import receive_merge_pdf
 
@@ -157,15 +157,16 @@ async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_
 
                 count = state.count_job_photos(job_id)
                 fresh = state.get_job(job_id) or job
-                # Edit one persistent dashboard rather than replying to every image.
-                if count == 1 or count % PROGRESS_UPDATE_EVERY == 0:
-                    await edit_message_safe(
-                        client,
-                        int(fresh["chat_id"]),
-                        fresh.get("status_message_id"),
-                        pdf_dashboard_text(fresh, count, int(fresh.get("total_input_bytes") or 0)),
-                        pdf_job_keyboard("collecting"),
-                    )
+                # Coalesced dashboard edit: hundreds of forwarded photos become a
+                # handful of updates instead of an edit flood.
+                await debounced_edit(
+                    client,
+                    int(fresh["chat_id"]),
+                    fresh.get("status_message_id"),
+                    pdf_dashboard_text(fresh, count, int(fresh.get("total_input_bytes") or 0)),
+                    pdf_job_keyboard("collecting"),
+                    immediate=(count == 1),
+                )
                 log.info("Added image %s to PDF job %s (%s total)", event.message.id, job_id, count)
     except Exception as exc:
         log.exception("Could not add image to PDF job %s", job_id)

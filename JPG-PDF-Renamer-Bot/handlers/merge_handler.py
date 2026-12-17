@@ -1,4 +1,12 @@
-"""Merge PDFs workflow: collect PDFs → validate → merge → send one PDF."""
+"""Merge PDFs workflow: collect PDFs → validate → merge → send one PDF.
+
+Speed rules (same as the rest of the bot):
+
+- Every button branch acknowledges the callback query before any slow work.
+- Collection updates use the debounced editor so batch forwards never flood
+  Telegram's edit rate limits.
+- Upload progress is coalesced through ``UploadProgress``.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +14,6 @@ import html
 import logging
 import os
 import shutil
-import time
 import uuid
 from pathlib import Path
 
@@ -18,7 +25,15 @@ from keyboards.menus import merge_keyboard
 from services.file_validation import message_file_info
 from services.pdf_merge_service import validate_pdf_file, merge_pdfs
 from services.inflight import downloading, wait_for_downloads
-from services.ui import edit_message_safe, human_size, merge_dashboard_text
+from services.ui import (
+    UploadProgress,
+    answer_callback,
+    debounced_edit,
+    edit_message_safe,
+    human_size,
+    merge_dashboard_text,
+    safe_html,
+)
 
 log = logging.getLogger(__name__)
 
@@ -28,10 +43,6 @@ def _session_folder(session: dict) -> Path:
     if folder:
         return Path(folder)
     return JOBS_DIR / f"merge_{int(session['user_id'])}"
-
-
-def _safe_html(value: str) -> str:
-    return html.escape(str(value)[:80])
 
 
 async def _show_merge(client, event, session: dict, *, edit: bool = True) -> int:
@@ -124,7 +135,7 @@ async def receive_merge_pdf(client, event, user_id: int, chat_id: int) -> bool:
                 destination.unlink(missing_ok=True)
                 await client.send_message(
                     chat_id,
-                    f"⚠️ Skipped <code>{_safe_html(info['original_name'])}</code>. {html.escape(reason or 'Invalid PDF.')}",
+                    f"⚠️ Skipped <code>{safe_html(info['original_name'])}</code>. {html.escape(reason or 'Invalid PDF.')}",
                     buttons=merge_keyboard("collecting"),
                 )
                 return True
@@ -138,12 +149,18 @@ async def receive_merge_pdf(client, event, user_id: int, chat_id: int) -> bool:
 
         count = state.count_merge_files(user_id)
         fresh = state.get_merge_session(user_id) or session
-        await edit_message_safe(
+        await debounced_edit(
             client,
             int(fresh["chat_id"]),
             fresh.get("status_message_id"),
-            merge_dashboard_text(fresh, count, int(fresh.get("total_input_bytes") or 0), int(fresh.get("total_pages") or 0)),
+            merge_dashboard_text(
+                fresh, count,
+                int(fresh.get("total_input_bytes") or 0),
+                int(fresh.get("total_pages") or 0),
+                last_added=info["original_name"],
+            ),
             merge_keyboard("collecting"),
+            immediate=(count == 1),
         )
         log.info("Added PDF %s to merge session of user %s (%s total, %s pages)", event.message.id, user_id, count, page_count)
     except Exception as exc:
@@ -163,19 +180,22 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
     operation = action.split(":", 1)[1]
 
     if operation == "start":
+        await answer_callback(event)
         await start_merge(client, event, user_id, chat_id)
         return True
 
     session = state.get_merge_session(user_id)
     if not session:
+        await answer_callback(event, "No active merge.", alert=True)
         await event.edit("No active merge found. Start a new one below.", buttons=[[Button.inline("🔀 Start Merge PDFs", b"merge:start")], [Button.inline("🏠 Home", b"menu:home")]])
         return True
 
     if operation == "view":
+        await answer_callback(event)
         files = state.list_merge_files(user_id)
         lines = []
         for idx, item in enumerate(files[:20], start=1):
-            lines.append(f"{idx}. <code>{_safe_html(item['original_name'])}</code> — {int(item.get('page_count') or 0):,} pages")
+            lines.append(f"{idx}. <code>{safe_html(item['original_name'])}</code> — {int(item.get('page_count') or 0):,} pages")
         if len(files) > 20:
             lines.append(f"… and {len(files) - 20:,} more")
         text = (
@@ -183,7 +203,7 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
             f"📄 PDFs collected: <b>{len(files):,}</b>\n"
             f"📑 Total pages: <b>{int(session.get('total_pages') or 0):,}</b>\n"
             f"📦 Total size: <b>{human_size(int(session.get('total_input_bytes') or 0))}</b>\n"
-            "🔢 Page order: <b>Order you sent them</b>\n\n"
+            "🔢 Page order: <b>the order you sent them</b>\n\n"
             + ("\n".join(lines) if lines else "No PDFs collected yet.")
         )
         await event.edit(text, buttons=merge_keyboard(session["state"]))
@@ -191,14 +211,19 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         return True
 
     if operation == "undo":
+        if session["state"] not in {"collecting", "failed"}:
+            await answer_callback(event, "PDFs can only be removed before merging.", alert=True)
+            return True
+        if state.count_merge_files(user_id) == 0:
+            await answer_callback(event, "There are no PDFs to remove.", alert=True)
+            return True
+        await answer_callback(event, "↩️ Removing last PDF…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
             if not session or session["state"] not in {"collecting", "failed"}:
-                await event.answer("PDFs can only be removed before merging.", alert=True)
                 return True
             removed = state.remove_last_merge_file(user_id)
             if not removed:
-                await event.answer("There are no PDFs to remove.", alert=True)
                 return True
             Path(removed["path"]).unlink(missing_ok=True)
             if session["state"] == "failed":
@@ -206,7 +231,6 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
                 if old_output:
                     Path(old_output).unlink(missing_ok=True)
                 state.update_merge_session(user_id, state="collecting", output_path=None, error_text=None)
-            await event.answer("Last PDF removed.")
             fresh = state.get_merge_session(user_id) or session
             await edit_message_safe(
                 client, chat_id, int(event.message_id),
@@ -218,10 +242,13 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         return True
 
     if operation == "cancel":
+        if session["state"] not in {"collecting", "failed"}:
+            await answer_callback(event, "This merge can no longer be cancelled from collection mode.", alert=True)
+            return True
+        await answer_callback(event, "🗑️ Cancelling merge…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
             if not session or session["state"] not in {"collecting", "failed"}:
-                await event.answer("This merge can no longer be cancelled from collection mode.", alert=True)
                 return True
             folder = _session_folder(session)
             shutil.rmtree(folder, ignore_errors=True)
@@ -233,16 +260,22 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         return True
 
     if operation == "finish":
-        # Let PDFs that are still downloading land in the session first.
+        if session["state"] != "collecting":
+            await answer_callback(event, "This merge is not ready to finish.", alert=True)
+            return True
+        if state.count_merge_files(user_id) == 0:
+            await answer_callback(event, "Send at least one PDF first.", alert=True)
+            return True
+        # Acknowledge first so the spinner dies instantly even while we wait for
+        # PDFs that are still downloading.
+        await answer_callback(event, "⏳ Got it — merging your PDFs…")
         await wait_for_downloads(user_id)
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
             if not session or session["state"] != "collecting":
-                await event.answer("This merge is not ready to finish.", alert=True)
                 return True
             count = state.count_merge_files(user_id)
             if count == 0:
-                await event.answer("Send at least one PDF first.", alert=True)
                 return True
             state.update_merge_session(user_id, state="processing", status_message_id=int(event.message_id), error_text=None)
             try:
@@ -260,14 +293,19 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         return True
 
     if operation == "retry":
+        if session["state"] != "failed":
+            await answer_callback(event, "There is no failed merge to retry.", alert=True)
+            return True
+        if state.count_merge_files(user_id) == 0:
+            await answer_callback(event, "No saved PDFs remain in this merge.", alert=True)
+            return True
+        await answer_callback(event, "🔁 Retrying…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
             if not session or session["state"] != "failed":
-                await event.answer("There is no failed merge to retry.", alert=True)
                 return True
             count = state.count_merge_files(user_id)
             if count == 0:
-                await event.answer("No saved PDFs remain in this merge.", alert=True)
                 return True
             state.update_merge_session(user_id, state="processing", status_message_id=int(event.message_id), error_text=None)
             try:
@@ -282,6 +320,8 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
             if task_key not in job_tasks or job_tasks[task_key].done():
                 job_tasks[task_key] = asyncio.create_task(process_merge(client, user_id, job_tasks))
         return True
+
+    await answer_callback(event)
     return True
 
 
@@ -310,6 +350,10 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
                 f"📄 Joining <b>{file_count:,}</b> PDFs ({total_pages:,} pages) in send order…",
                 merge_keyboard("processing"),
             )
+            try:
+                await client.send_chat_action(int(session["chat_id"]), "typing")
+            except Exception:
+                pass
             paths = [row["path"] for row in files]
             total_pages = await asyncio.to_thread(merge_pdfs, paths, output_path)
 
@@ -329,31 +373,13 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
             output_path = send_path
             state.update_merge_session(user_id, output_path=str(output_path))
 
-        last_progress_edit = [0.0]
-        progress_tasks: list[asyncio.Task] = []
-
-        async def publish_progress(current: int, total: int) -> None:
-            if total <= 0:
-                return
-            percent = min(100, int(current * 100 / total))
-            await edit_message_safe(
-                client,
-                int(session["chat_id"]),
-                session.get("status_message_id"),
-                "<b>📤 UPLOADING MERGED PDF TO TELEGRAM</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"📄 PDFs: <b>{file_count:,}</b>\n"
-                f"📑 Pages: <b>{total_pages:,}</b>\n"
-                f"📦 Size: <b>{human_size(total)}</b>\n"
-                f"⬆️ Progress: <b>{percent}%</b>\n"
-                f"<code>{'█' * (percent // 5)}{'░' * (20 - percent // 5)}</code>",
-                merge_keyboard("processing"),
-            )
-
-        def upload_callback(current: int, total: int) -> None:
-            now = time.monotonic()
-            if current >= total or now - last_progress_edit[0] >= 3:
-                last_progress_edit[0] = now
-                progress_tasks.append(asyncio.create_task(publish_progress(current, total)))
+        progress = UploadProgress(
+            client, int(session["chat_id"]), session.get("status_message_id"),
+            "UPLOADING MERGED PDF TO TELEGRAM",
+            f"📄 <b>{file_count:,}</b> PDFs · 📑 <b>{total_pages:,}</b> pages",
+            merge_keyboard("processing"),
+        )
+        await progress.show(0, output_size, immediate=True)
 
         await client.send_file(
             int(session["chat_id"]),
@@ -366,10 +392,9 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
                 "🔢 Order: as you sent them"
             ),
             force_document=True,
-            progress_callback=upload_callback,
+            progress_callback=progress.feed,
         )
-        if progress_tasks:
-            await asyncio.gather(*progress_tasks, return_exceptions=True)
+        await progress.close()
 
         state.record_merge_success(user_id, total_pages)
         shutil.rmtree(folder, ignore_errors=True)

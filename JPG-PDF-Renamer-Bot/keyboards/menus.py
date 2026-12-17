@@ -4,8 +4,8 @@ from telethon import Button
 
 def home_keyboard(is_admin: bool = False):
     rows = [
-        [Button.inline("📸 JPG → PDF", b"pdf:new"), Button.inline("✏️ Rename File", b"rename:start")],
-        [Button.inline("🔀 Merge PDFs", b"merge:start"), Button.inline("📊 My Usage", b"usage")],
+        [Button.inline("📸 JPG → PDF", b"pdf:new"), Button.inline("🔀 Merge PDFs", b"merge:start")],
+        [Button.inline("✏️ Rename File", b"rename:start"), Button.inline("📊 My Usage", b"usage")],
         [Button.inline("ℹ️ Help", b"help")],
     ]
     if is_admin:

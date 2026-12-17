@@ -1,21 +1,23 @@
-"""Rename workflow: receive file → preview name → confirm → send document."""
+"""Rename workflow: receive file → preview name → confirm → send document.
+
+Speed rules: every button branch acknowledges the callback query before any
+slow work (especially the upload in ``rename:confirm``), and upload progress
+is coalesced through ``UploadProgress``.
+"""
 from __future__ import annotations
 
 import asyncio
 import html
 import logging
 import os
-import time
 import uuid
 from pathlib import Path
-
-from telethon import Button
 
 from config import TEMP_DIR, MAX_FILE_SIZE_BYTES, ADMIN_IDS
 from services import file_state as state
 from keyboards.menus import home_keyboard, rename_cancel_keyboard, rename_confirm_keyboard
 from services.file_validation import message_file_info, safe_new_filename
-from services.ui import human_size
+from services.ui import UploadProgress, answer_callback, human_size
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +96,7 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
             "<b>✅ FILE RECEIVED</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"📄 Current name: <code>{html.escape(info['original_name'][:140])}</code>\n"
             f"📦 Size: <b>{human_size(actual_size)}</b>\n\n"
-            "Now send the <b>new filename as a text message</b>. You can type it with or without the extension; the original extension will be preserved.",
+            "Now send the <b>new filename as a text message</b>. Type it with or without the extension — the original extension is preserved.",
             buttons=rename_cancel_keyboard(),
             link_preview=False,
         )
@@ -132,112 +134,116 @@ async def receive_new_name(client, event, user_id: int, chat_id: int, raw_name: 
     return True
 
 
-async def handle_rename_callback(client, event, action: str, user_id: int, chat_id: int) -> bool:
+async def handle_rename_callback(client, event, action: str, user_id: int, chat_id: int, user_locks) -> bool:
     if not action.startswith("rename:"):
         return False
     operation = action.split(":", 1)[1]
+
     if operation == "start":
+        await answer_callback(event)
         await start_rename(client, event, user_id, chat_id)
         return True
+
     if operation == "cancel":
-        await cancel_rename(client, user_id, chat_id, notify=False)
+        await answer_callback(event, "🗑️ Cancelling…")
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            await cancel_rename(client, user_id, chat_id, notify=False)
         await event.edit("✅ Rename process cancelled. Temporary file removed.", buttons=home_keyboard(user_id in ADMIN_IDS))
         return True
+
     if operation == "edit":
-        session = state.get_rename_session(user_id)
-        if not session or not session.get("source_path"):
-            await event.edit("No file is waiting to be renamed. Start again.", buttons=home_keyboard(user_id in ADMIN_IDS))
-            return True
-        state.set_rename_session(
-            user_id, chat_id, "waiting_name", session.get("source_path"), session.get("original_name"),
-            int(session.get("size_bytes") or 0), session.get("mime_type"), None,
-        )
-        await event.edit(
-            "✏️ Send the new filename as a text message.\n"
-            f"Original extension: <code>{html.escape(Path(session.get('original_name') or '').suffix or '(none)')}</code>",
-            buttons=rename_cancel_keyboard(),
-        )
+        await answer_callback(event)
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            session = state.get_rename_session(user_id)
+            if not session or not session.get("source_path"):
+                await event.edit("No file is waiting to be renamed. Start again.", buttons=home_keyboard(user_id in ADMIN_IDS))
+                return True
+            state.set_rename_session(
+                user_id, chat_id, "waiting_name", session.get("source_path"), session.get("original_name"),
+                int(session.get("size_bytes") or 0), session.get("mime_type"), None,
+            )
+            await event.edit(
+                "✏️ Send the new filename as a text message.\n"
+                f"Original extension: <code>{html.escape(Path(session.get('original_name') or '').suffix or '(none)')}</code>",
+                buttons=rename_cancel_keyboard(),
+            )
         return True
+
     if operation == "confirm":
         session = state.get_rename_session(user_id)
         if not session or session["state"] != "confirming" or not session.get("source_path") or not session.get("proposed_name"):
+            await answer_callback(event, "This rename preview expired.", alert=True)
             await event.edit("This rename preview expired. Please start again.", buttons=home_keyboard(user_id in ADMIN_IDS))
             return True
-        source = Path(session["source_path"])
-        if not source.is_file():
-            state.delete_rename_session(user_id)
-            await event.edit("❌ The temporary source file is missing. Please send it again.", buttons=home_keyboard(user_id in ADMIN_IDS))
-            return True
-        target = source.parent / session["proposed_name"]
-        if target.resolve() != source.resolve() and target.exists():
-            stem, suffix = target.stem, target.suffix
-            number = 2
-            while target.exists():
-                target = source.parent / f"{stem}_{number}{suffix}"
-                number += 1
-        try:
-            os.replace(source, target)
-            last_progress_edit = [0.0]
-            progress_tasks: list[asyncio.Task] = []
+        # Acknowledge BEFORE the upload so the button spinner dies instantly.
+        await answer_callback(event, "📤 Sending renamed file…")
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            return await _confirm_and_send(client, event, user_id, chat_id)
 
-            async def publish_progress(current: int, total: int) -> None:
-                if total <= 0:
-                    return
-                percent = min(100, int(current * 100 / total))
-                try:
-                    await client.edit_message(
-                        chat_id,
-                        int(event.message_id),
-                        "<b>📤 SENDING RENAMED FILE</b>\n━━━━━━━━━━━━━━━━━━\n"
-                        f"📄 <code>{html.escape(target.name[:140])}</code>\n"
-                        f"⬆️ Upload progress: <b>{percent}%</b>\n"
-                        f"<code>{'█' * (percent // 5)}{'░' * (20 - percent // 5)}</code>",
-                        buttons=rename_cancel_keyboard(),
-                    )
-                except Exception:
-                    pass
+    await answer_callback(event)
+    return True
 
-            def upload_callback(current: int, total: int) -> None:
-                now = time.monotonic()
-                if current >= total or now - last_progress_edit[0] >= 3:
-                    last_progress_edit[0] = now
-                    progress_tasks.append(asyncio.create_task(publish_progress(current, total)))
 
-            await client.send_file(
-                chat_id,
-                str(target),
-                caption=(
-                    "✅ <b>FILE RENAMED SUCCESSFULLY</b>\n"
-                    f"📄 <code>{html.escape(target.name[:180])}</code>\n"
-                    f"📦 Size: <b>{human_size(target.stat().st_size)}</b>"
-                ),
-                force_document=True,
-                progress_callback=upload_callback,
-            )
-            if progress_tasks:
-                await asyncio.gather(*progress_tasks, return_exceptions=True)
-        except Exception as exc:
-            log.exception("Rename upload failed")
-            # Keep the file/session for a retry, and point the session at its new target path.
-            if target.exists():
-                state.set_rename_session(
-                    user_id, chat_id, "confirming", str(target), session.get("original_name"),
-                    int(session.get("size_bytes") or 0), session.get("mime_type"), target.name,
-                )
-            await event.edit(
-                f"❌ Could not send the renamed file: {html.escape(str(exc)[:300])}\nYou can retry the confirmation.",
-                buttons=rename_confirm_keyboard(),
-            )
-            return True
-
-        state.record_rename(user_id, session.get("original_name") or "file", target.name, int(session.get("size_bytes") or 0))
-        target.unlink(missing_ok=True)
-        state.delete_rename_session(user_id)
-        try:
-            await event.edit("✅ Your renamed file has been sent above. The temporary copy was removed.", buttons=home_keyboard(user_id in ADMIN_IDS))
-        except Exception:
-            log.debug("Rename succeeded but its confirmation message could not be updated", exc_info=True)
+async def _confirm_and_send(client, event, user_id: int, chat_id: int) -> bool:
+    session = state.get_rename_session(user_id)
+    if not session or session["state"] != "confirming" or not session.get("source_path") or not session.get("proposed_name"):
+        await event.edit("This rename preview expired. Please start again.", buttons=home_keyboard(user_id in ADMIN_IDS))
         return True
+    source = Path(session["source_path"])
+    if not source.is_file():
+        state.delete_rename_session(user_id)
+        await event.edit("❌ The temporary source file is missing. Please send it again.", buttons=home_keyboard(user_id in ADMIN_IDS))
+        return True
+    target = source.parent / session["proposed_name"]
+    if target.resolve() != source.resolve() and target.exists():
+        stem, suffix = target.stem, target.suffix
+        number = 2
+        while target.exists():
+            target = source.parent / f"{stem}_{number}{suffix}"
+            number += 1
+    try:
+        os.replace(source, target)
+        progress = UploadProgress(
+            client, chat_id, int(event.message_id),
+            "SENDING RENAMED FILE",
+            f"📄 <code>{html.escape(target.name[:140])}</code>",
+            rename_cancel_keyboard(),
+        )
+        await progress.show(0, target.stat().st_size, immediate=True)
+
+        await client.send_file(
+            chat_id,
+            str(target),
+            caption=(
+                "✅ <b>FILE RENAMED SUCCESSFULLY</b>\n"
+                f"📄 <code>{html.escape(target.name[:180])}</code>\n"
+                f"📦 Size: <b>{human_size(target.stat().st_size)}</b>"
+            ),
+            force_document=True,
+            progress_callback=progress.feed,
+        )
+        await progress.close()
+    except Exception as exc:
+        log.exception("Rename upload failed")
+        # Keep the file/session for a retry, and point the session at its new target path.
+        if target.exists():
+            state.set_rename_session(
+                user_id, chat_id, "confirming", str(target), session.get("original_name"),
+                int(session.get("size_bytes") or 0), session.get("mime_type"), target.name,
+            )
+        await event.edit(
+            f"❌ Could not send the renamed file: {html.escape(str(exc)[:300])}\nYou can retry the confirmation.",
+            buttons=rename_confirm_keyboard(),
+        )
+        return True
+
+    state.record_rename(user_id, session.get("original_name") or "file", target.name, int(session.get("size_bytes") or 0))
+    target.unlink(missing_ok=True)
+    state.delete_rename_session(user_id)
+    try:
+        await event.edit("✅ Your renamed file has been sent above. The temporary copy was removed.", buttons=home_keyboard(user_id in ADMIN_IDS))
+    except Exception:
+        log.debug("Rename succeeded but its confirmation message could not be updated", exc_info=True)
     return True
 
 

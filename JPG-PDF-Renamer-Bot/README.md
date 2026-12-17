@@ -20,6 +20,8 @@ Built for Railway using Python, Telethon/MTProto, Pillow, pypdf, and a **plain J
 - Each PDF is validated on download (signature + real page count); corrupt or password-protected PDFs are skipped with a clear reason.
 - Merge progress dashboard with page counts, view-list, remove-last-PDF, retry and cancel options.
 - JSON metadata saved atomically to `/data/state.json`; input files are stored in per-job folders on the same persistent volume.
+- **Instant button responses:** every button press is acknowledged before any slow work, so the Telegram loading spinner never hangs (even during downloads/uploads).
+- **Live progress cards** with percent + progress bar for every upload; collection counters update continuously without edit-flooding Telegram (updates are auto-coalesced).
 - Progress messages for collection and upload; remove-last-photo, cancel and retry options.
 - File rename with safe filename validation, extension preservation, confirmation and duplicate-name protection.
 - User usage counts (including merges and merged pages) and admin statistics stored in the JSON state file.
@@ -117,7 +119,7 @@ All three credentials (`API_ID`, `API_HASH`, and `BOT_TOKEN`) are required. Keep
 | `MAX_OUTPUT_SIZE_MB` | `2000` |
 | `MAX_IMAGES_PER_PDF` | `2000` |
 | `MAX_PDFS_PER_MERGE` | `100` |
-| `PROGRESS_UPDATE_EVERY` | `10` |
+| `PROGRESS_UPDATE_EVERY` | `10` (legacy; collection updates are auto-coalesced now) |
 | `JOB_RETENTION_DAYS` | `7` |
 | `RENAME_RETENTION_HOURS` | `24` |
 | `LOG_LEVEL` | `INFO` |
@@ -149,7 +151,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q .
 ```
 
-Automated unit tests cover filename validation, PDF output, PDF merge/validation, JSON state persistence, duplicate message protection, batch ordering, merge collect/undo/recovery flows, job cancellation/recovery metadata, and usage counters. A live Telegram integration test requires your own credentials and a running bot; never put credentials in GitHub or share them in chat.
+Automated unit tests cover filename validation, PDF output, PDF merge/validation, JSON state persistence, duplicate message protection, batch ordering, merge collect/undo/recovery flows, job cancellation/recovery metadata, UI helpers (progress bars, debounced status edits), and usage counters. A live Telegram integration test requires your own credentials and a running bot; never put credentials in GitHub or share them in chat.
 
 ## Size limits and caveats
 
