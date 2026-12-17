@@ -33,6 +33,7 @@ def _empty_state() -> dict[str, Any]:
         "job_photos": {},
         "rename_sessions": {},
         "rename_history": [],
+        "merge_sessions": {},
     }
 
 
@@ -97,6 +98,7 @@ def _touch_user(data: dict[str, Any], user_id: int, username: str | None = None,
             "user_id": int(user_id), "username": username, "first_name": first_name,
             "first_seen": now, "last_seen": now,
             "completed_pdfs": 0, "photos_processed": 0, "files_renamed": 0,
+            "merges_completed": 0, "merged_pages": 0,
         }
         data["users"][key] = user
     else:
@@ -265,6 +267,152 @@ def delete_rename_session(user_id: int) -> None:
         _save(data)
 
 
+# --- Merge PDFs sessions (PDF Tools Suite) ---------------------------------
+# One active session per user, mirroring the rename-session pattern. Files are
+# stored inside the session record itself because merges are small (<= 100 PDFs).
+
+def set_merge_session(user_id: int, chat_id: int, state: str,
+                      folder: str | None = None, output_path: str | None = None,
+                      status_message_id: int | None = None,
+                      error_text: str | None = None) -> None:
+    with _LOCK:
+        data = _load()
+        key = str(int(user_id))
+        old = data["merge_sessions"].get(key)
+        now = utc_now()
+        data["merge_sessions"][key] = {
+            "user_id": int(user_id), "chat_id": int(chat_id), "state": str(state),
+            "folder": folder, "output_path": output_path,
+            "status_message_id": status_message_id,
+            "files": old.get("files", []) if old else [],
+            "total_input_bytes": int(old.get("total_input_bytes") or 0) if old else 0,
+            "total_pages": int(old.get("total_pages") or 0) if old else 0,
+            "error_text": error_text,
+            "created_at": old.get("created_at", now) if old else now,
+            "updated_at": now,
+        }
+        _save(data)
+
+
+def get_merge_session(user_id: int) -> dict[str, Any] | None:
+    with _LOCK:
+        row = _load()["merge_sessions"].get(str(int(user_id)))
+        return dict(row) if row else None
+
+
+def delete_merge_session(user_id: int) -> None:
+    with _LOCK:
+        data = _load()
+        data["merge_sessions"].pop(str(int(user_id)), None)
+        _save(data)
+
+
+def update_merge_session(user_id: int, **fields: Any) -> None:
+    allowed = {"state", "folder", "output_path", "status_message_id", "error_text", "chat_id"}
+    values = {k: v for k, v in fields.items() if k in allowed}
+    if not values:
+        return
+    with _LOCK:
+        data = _load()
+        session = data["merge_sessions"].get(str(int(user_id)))
+        if session is None:
+            return
+        session.update(values)
+        session["updated_at"] = utc_now()
+        _save(data)
+
+
+def add_merge_file(user_id: int, message_id: int, path: str,
+                   original_name: str, size_bytes: int, page_count: int) -> bool:
+    """Persist one collected PDF; duplicate Telegram message IDs are ignored."""
+    with _LOCK:
+        data = _load()
+        session = data["merge_sessions"].get(str(int(user_id)))
+        if session is None:
+            return False
+        files = session.setdefault("files", [])
+        if any(int(f["message_id"]) == int(message_id) for f in files):
+            return False
+        files.append({
+            "message_id": int(message_id), "path": str(path),
+            "original_name": str(original_name),
+            "size_bytes": max(0, int(size_bytes)),
+            "page_count": max(0, int(page_count)),
+            "created_at": utc_now(),
+        })
+        session["total_input_bytes"] = int(session.get("total_input_bytes") or 0) + max(0, int(size_bytes))
+        session["total_pages"] = int(session.get("total_pages") or 0) + max(0, int(page_count))
+        session["updated_at"] = utc_now()
+        _save(data)
+        return True
+
+
+def list_merge_files(user_id: int) -> list[dict[str, Any]]:
+    with _LOCK:
+        session = _load()["merge_sessions"].get(str(int(user_id)))
+        if not session:
+            return []
+        files = session.get("files") or []
+        return [dict(f) for f in sorted(files, key=lambda f: int(f["message_id"]))]
+
+
+def count_merge_files(user_id: int) -> int:
+    with _LOCK:
+        session = _load()["merge_sessions"].get(str(int(user_id)))
+        if not session:
+            return 0
+        return len(session.get("files") or [])
+
+
+def remove_last_merge_file(user_id: int) -> dict[str, Any] | None:
+    with _LOCK:
+        data = _load()
+        session = data["merge_sessions"].get(str(int(user_id)))
+        if not session or not session.get("files"):
+            return None
+        files = session["files"]
+        item = max(files, key=lambda f: int(f["message_id"]))
+        files.remove(item)
+        session["total_input_bytes"] = max(0, int(session.get("total_input_bytes") or 0) - int(item.get("size_bytes") or 0))
+        session["total_pages"] = max(0, int(session.get("total_pages") or 0) - int(item.get("page_count") or 0))
+        session["updated_at"] = utc_now()
+        _save(data)
+        return dict(item)
+
+
+def clear_merge_files(user_id: int) -> None:
+    with _LOCK:
+        data = _load()
+        session = data["merge_sessions"].get(str(int(user_id)))
+        if session is None:
+            return
+        session["files"] = []
+        session["total_input_bytes"] = 0
+        session["total_pages"] = 0
+        session["updated_at"] = utc_now()
+        _save(data)
+
+
+def all_merge_sessions() -> list[dict[str, Any]]:
+    with _LOCK:
+        return [dict(item) for item in _load()["merge_sessions"].values()]
+
+
+def recover_merge_sessions_on_startup() -> int:
+    """Sessions left in 'processing' by a restart become retryable 'failed'."""
+    with _LOCK:
+        data = _load()
+        recovered = 0
+        for session in data["merge_sessions"].values():
+            if session.get("state") == "processing":
+                session["state"] = "failed"
+                session["error_text"] = "The bot restarted during merging. Your PDFs were kept; press Retry Merge to continue."
+                session["updated_at"] = utc_now()
+                recovered += 1
+        _save(data)
+        return recovered
+
+
 def record_rename(user_id: int, original_name: str, new_name: str, size_bytes: int) -> None:
     with _LOCK:
         data = _load()
@@ -287,13 +435,24 @@ def record_pdf_success(user_id: int, image_count: int) -> None:
         _save(data)
 
 
+def record_merge_success(user_id: int, page_count: int) -> None:
+    with _LOCK:
+        data = _load()
+        user = _touch_user(data, user_id)
+        user["merges_completed"] = int(user.get("merges_completed", 0)) + 1
+        user["merged_pages"] = int(user.get("merged_pages", 0)) + max(0, int(page_count))
+        _save(data)
+
+
 def user_usage(user_id: int) -> dict[str, int]:
     with _LOCK:
         data = _load()
         user = data["users"].get(str(int(user_id)))
         if not user:
-            return {"completed_pdfs": 0, "photos_processed": 0, "files_renamed": 0}
-        return {key: int(user.get(key, 0)) for key in ("completed_pdfs", "photos_processed", "files_renamed")}
+            return {"completed_pdfs": 0, "photos_processed": 0, "files_renamed": 0,
+                    "merges_completed": 0, "merged_pages": 0}
+        return {key: int(user.get(key, 0)) for key in
+                ("completed_pdfs", "photos_processed", "files_renamed", "merges_completed", "merged_pages")}
 
 
 def overall_stats() -> dict[str, int]:
@@ -306,6 +465,8 @@ def overall_stats() -> dict[str, int]:
             "pdfs": sum(int(u.get("completed_pdfs", 0)) for u in users),
             "photos": sum(int(u.get("photos_processed", 0)) for u in users),
             "renamed": sum(int(u.get("files_renamed", 0)) for u in users),
+            "merges": sum(int(u.get("merges_completed", 0)) for u in users),
+            "merged_pages": sum(int(u.get("merged_pages", 0)) for u in users),
             "active_jobs": sum(1 for j in jobs if j.get("status") == "collecting"),
         }
 

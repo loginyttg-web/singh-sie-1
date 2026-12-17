@@ -52,6 +52,15 @@ def is_supported_image(info: dict[str, Any] | None) -> bool:
     return mime_type in IMAGE_MIME_ALLOWLIST or (mime_type.startswith("image/") and extension in SAFE_IMAGE_EXTENSIONS)
 
 
+def is_pdf_file(info: dict[str, Any] | None) -> bool:
+    """True when a Telegram file looks like a PDF (extension or MIME type)."""
+    if not info:
+        return False
+    mime_type = str(info["mime_type"]).lower()
+    extension = str(info["extension"]).lower()
+    return mime_type == "application/pdf" or extension == ".pdf"
+
+
 def validate_image_file(path: str | Path) -> tuple[bool, str | None]:
     try:
         with Image.open(path) as image:

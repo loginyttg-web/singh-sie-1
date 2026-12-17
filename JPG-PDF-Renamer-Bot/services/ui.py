@@ -27,6 +27,8 @@ def home_text(first_name: str | None = None) -> str:
         f"Hello, <b>{name}</b>!\n\n"
         "📸 <b>JPG → PDF</b>\n"
         "Collect 500+ photos in batches and combine them into one PDF.\n\n"
+        "🔀 <b>Merge PDFs</b>\n"
+        "Send multiple PDFs and combine them into a single PDF, in the order you send them.\n\n"
         "✏️ <b>File Renamer</b>\n"
         "Rename PDFs, documents, ZIPs, videos and other files without changing their contents.\n\n"
         "Choose a tool below to get started."
@@ -43,11 +45,16 @@ def help_text() -> str:
         "3. The counter updates as photos arrive.\n"
         "4. Tap <b>Finish & Create PDF</b> after the last batch.\n\n"
         "Photo pages are sorted by Telegram message order. JPG, PNG, WEBP, GIF, BMP and other common image formats are supported.\n\n"
+        "<b>🔀 Merge PDFs</b>\n"
+        "1. Tap <b>Merge PDFs</b>.\n"
+        "2. Send the PDF files one by one (or forward them in batches). The bot validates each PDF and counts its pages.\n"
+        "3. Tap <b>Merge & Send</b> after the last PDF. Pages are joined in the order you sent them.\n\n"
+        "Password-protected PDFs cannot be merged — send an unlocked copy. Use <b>Remove Last PDF</b> to fix the order.\n\n"
         "<b>✏️ File Renamer</b>\n"
         "1. Tap <b>Rename File</b>.\n"
         "2. Send the file.\n"
         "3. Type its new name and confirm. The original extension is preserved.\n\n"
-        "Use <code>/cancel</code> to cancel a rename prompt. The bot processes jobs in your private chat only."
+        "Use <code>/cancel</code> to cancel a rename prompt or merge. The bot processes jobs in your private chat only."
     )
 
 
@@ -89,6 +96,44 @@ def pdf_dashboard_text(job: dict, photo_count: int, input_bytes: int) -> str:
     return (
         "<b>📸 JPG → PDF</b>\n"
         f"Job <code>PDF-{job_id:04d}</code> is currently <b>{html.escape(status)}</b>."
+    )
+
+
+def merge_dashboard_text(session: dict, file_count: int, input_bytes: int, total_pages: int) -> str:
+    status = session["state"]
+    if status == "collecting":
+        return (
+            "<b>🔀 MERGE PDFs · ACTIVE</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📄 PDFs collected: <b>{file_count:,}</b>\n"
+            f"📑 Total pages: <b>{total_pages:,}</b>\n"
+            f"📦 Input size: <b>{human_size(input_bytes)}</b>\n"
+            "📄 Output: <b>One merged PDF</b>\n\n"
+            "🟢 Collection is open; send more PDFs to add them.\n"
+            "Pages are joined in the order you send them. Tap <b>Merge & Send</b> only after the last PDF."
+        )
+    if status == "processing":
+        return (
+            "<b>⚙️ MERGING YOUR PDFs</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📄 PDFs: <b>{file_count:,}</b>\n"
+            f"📑 Pages: <b>{total_pages:,}</b>\n"
+            "📄 Joining all pages into one PDF, then uploading it to Telegram.\n\n"
+            "Please keep this chat open. Upload progress will appear here."
+        )
+    if status == "failed":
+        error = html.escape((session.get("error_text") or "The merge could not be completed.")[:600])
+        return (
+            "<b>⚠️ MERGE NEEDS ATTENTION</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📄 PDFs collected: <b>{file_count:,}</b>\n"
+            f"📑 Total pages: <b>{total_pages:,}</b>\n\n"
+            f"<b>Reason:</b> {error}\n\n"
+            "You can retry, remove the last PDF, or cancel this merge."
+        )
+    return (
+        "<b>🔀 Merge PDFs</b>\n"
+        f"This merge is currently <b>{html.escape(status)}</b>."
     )
 
 

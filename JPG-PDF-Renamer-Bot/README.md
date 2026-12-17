@@ -1,25 +1,29 @@
-# 🧰 JPG → PDF + File Renamer Telegram Bot
+# 🧰 JPG → PDF + Merge PDFs + File Renamer Telegram Bot
 
-One Telegram bot with two tools:
+One Telegram bot with a small PDF/file tools suite:
 
 - **JPG → PDF:** collect photos over multiple batches, keep appending until **Finish & Create PDF** is pressed, then create one ordered PDF.
+- **Merge PDFs:** send multiple PDF files, then merge them into one combined PDF in the order you sent them.
 - **File Renamer:** receive a document/media file, ask for a new filename, preview it, then deliver the renamed copy.
 
-Built for Railway using Python, Telethon/MTProto, Pillow, and a **plain JSON file store**. It uses **no database, no SQLite, and no external database service**.
+Built for Railway using Python, Telethon/MTProto, Pillow, pypdf, and a **plain JSON file store**. It uses **no database, no SQLite, and no external database service**.
 
 ## Features
 
-- Modern inline menus and PDF-job dashboard.
+- Modern inline menus, PDF-job dashboard, and merge dashboard.
 - Handles batches of 100 photos per send/forward (or whatever batch size Telegram allows) and adds them to the same active job.
 - Supports up to `MAX_IMAGES_PER_PDF` images per job (default 2,000), subject to Telegram and hosting limits.
 - Preserves order by Telegram message ID, not the order in which downloads finish.
 - JPG/JPEG, PNG, WEBP, GIF, BMP, TIFF and image formats Pillow can decode.
 - A4 PDF page layout with image orientation correction; animated images use their first frame.
+- **Merge PDFs:** combine up to `MAX_PDFS_PER_MERGE` PDFs (default 100) into one PDF, keeping pages and sizes exactly as the sources, in send order.
+- Each PDF is validated on download (signature + real page count); corrupt or password-protected PDFs are skipped with a clear reason.
+- Merge progress dashboard with page counts, view-list, remove-last-PDF, retry and cancel options.
 - JSON metadata saved atomically to `/data/state.json`; input files are stored in per-job folders on the same persistent volume.
 - Progress messages for collection and upload; remove-last-photo, cancel and retry options.
 - File rename with safe filename validation, extension preservation, confirmation and duplicate-name protection.
-- User usage counts and admin statistics stored in the JSON state file.
-- Temporary files are cleaned after successful delivery or cancellation.
+- User usage counts (including merges and merged pages) and admin statistics stored in the JSON state file.
+- Temporary files are cleaned after successful delivery or cancellation; expired merge sessions are removed by scheduled cleanup.
 - Secrets and session files are excluded by `.gitignore`.
 
 ## File tree
@@ -40,6 +44,7 @@ JPG-PDF-Renamer-Bot/
 │   ├── start.py
 │   ├── media_handler.py
 │   ├── pdf_handler.py
+│   ├── merge_handler.py
 │   ├── rename_handler.py
 │   └── callback_handler.py
 ├── keyboards/
@@ -47,12 +52,14 @@ JPG-PDF-Renamer-Bot/
 ├── services/
 │   ├── file_state.py       # Plain JSON state; no DB
 │   ├── file_validation.py
-│   ├── pdf_service.py
+│   ├── pdf_service.py      # Images → PDF (Pillow)
+│   ├── pdf_merge_service.py # PDF merge + validation (pypdf)
 │   ├── cleanup.py
 │   └── ui.py
 └── tests/
     ├── test_file_validation.py
     ├── test_pdf_service.py
+    ├── test_pdf_merge_service.py
     └── test_file_state.py
 ```
 
@@ -65,6 +72,20 @@ JPG-PDF-Renamer-Bot/
 5. The bot validates each image, creates one PDF in message order, uploads the document, and cleans the temporary inputs after successful delivery.
 
 If you press Finish before a batch finishes arriving, those not-yet-delivered photos cannot be included.
+
+## How Merge PDFs works
+
+1. Open the bot in a private chat and send `/start`.
+2. Tap **Merge PDFs** to open the merge dashboard.
+3. Send the PDF files one by one, or forward them in batches. The bot downloads and validates each PDF (signature + page count) and keeps them in Telegram message order.
+4. Tap **Merge & Send** after the last PDF. The bot joins every page in send order into one PDF and uploads it as a document.
+5. Temporary PDFs are removed after successful delivery; **Remove Last PDF**, **Cancel Merge**, and **Retry Merge** handle mistakes and failures.
+
+Notes:
+
+- Password-protected PDFs cannot be merged — send an unlocked copy.
+- **Finish & Create PDF** (photos) and **Merge & Send** (PDFs) are separate tools; starting one does not disturb the other, and `/cancel` cancels the active rename/collect/merge flow.
+- The output file is named `Merged-N-PDFs.pdf`, where N is the number of source PDFs.
 
 ## Telegram credentials
 
@@ -95,6 +116,7 @@ All three credentials (`API_ID`, `API_HASH`, and `BOT_TOKEN`) are required. Keep
 | `MAX_FILE_SIZE_MB` | `2048` |
 | `MAX_OUTPUT_SIZE_MB` | `2000` |
 | `MAX_IMAGES_PER_PDF` | `2000` |
+| `MAX_PDFS_PER_MERGE` | `100` |
 | `PROGRESS_UPDATE_EVERY` | `10` |
 | `JOB_RETENTION_DAYS` | `7` |
 | `RENAME_RETENTION_HOURS` | `24` |
@@ -127,13 +149,15 @@ python -m unittest discover -s tests -v
 python -m compileall -q .
 ```
 
-Automated unit tests cover filename validation, PDF output, JSON state persistence, duplicate message protection, batch ordering, job cancellation/recovery metadata, and usage counters. A live Telegram integration test requires your own credentials and a running bot; never put credentials in GitHub or share them in chat.
+Automated unit tests cover filename validation, PDF output, PDF merge/validation, JSON state persistence, duplicate message protection, batch ordering, merge collect/undo/recovery flows, job cancellation/recovery metadata, and usage counters. A live Telegram integration test requires your own credentials and a running bot; never put credentials in GitHub or share them in chat.
 
 ## Size limits and caveats
 
 - The app defaults permit an individual input up to 2,048 MiB; this does **not** override Telegram's transfer rules or Railway's storage/CPU/RAM/timeout restrictions.
 - The final PDF must fit `MAX_OUTPUT_SIZE_MB` and Telegram's applicable upload limit. The bot does not split an oversized PDF automatically.
+- A merged PDF must also fit `MAX_OUTPUT_SIZE_MB`; remove some PDFs and retry if the output would be too large.
 - 500+ images are collected in batches, but all input images and the output PDF need enough disk space during conversion.
+- Merging keeps each page exactly as-is (sizes and content); password-protected PDFs are rejected before merging.
 - The JSON file tracks metadata only; image/document bytes are held in ordinary files and removed after successful delivery/cancellation or scheduled cleanup.
 - The bot processes files only in private chats. It does not modify the original message or file stored in Telegram; renaming sends a new copy.
 
