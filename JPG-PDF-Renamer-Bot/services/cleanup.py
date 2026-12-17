@@ -13,6 +13,7 @@ def cleanup_old_data() -> dict[str, int]:
     candidates = state.cleanup_candidates(JOB_RETENTION_DAYS, RENAME_RETENTION_HOURS)
     removed_jobs = 0
     removed_rename_files = 0
+    removed_merges = 0
     known_old_folders: set[Path] = set()
     for job in candidates["jobs"]:
         folder = job.get("folder")
@@ -28,6 +29,16 @@ def cleanup_old_data() -> dict[str, int]:
             Path(source_path).unlink(missing_ok=True)
             removed_rename_files += 1
         state.delete_rename_session(int(session["user_id"]))
+    for session in candidates.get("merges", []):
+        folder = session.get("folder")
+        if folder:
+            known_old_folders.add(Path(folder).resolve())
+            shutil.rmtree(folder, ignore_errors=True)
+        output_path = session.get("output_path")
+        if output_path:
+            Path(output_path).unlink(missing_ok=True)
+        state.delete_merge_session(int(session["user_id"]))
+        removed_merges += 1
 
     # Remove only untracked/expired files; never wipe files referenced by active sessions.
     cutoff = time.time() - (RENAME_RETENTION_HOURS * 3600)
@@ -47,7 +58,11 @@ def cleanup_old_data() -> dict[str, int]:
     # Clean leftover folder contents only for job folders already selected as expired.
     for folder in known_old_folders:
         shutil.rmtree(folder, ignore_errors=True)
-    return {"jobs_removed": removed_jobs, "rename_files_removed": removed_rename_files}
+    return {
+        "jobs_removed": removed_jobs,
+        "rename_files_removed": removed_rename_files,
+        "merges_removed": removed_merges,
+    }
 
 
 def _all_rename_sessions() -> list[dict]:

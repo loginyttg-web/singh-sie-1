@@ -53,7 +53,7 @@ async def incoming_message(event) -> None:
             # Non-image media is a suitable source for the renamer, but only after the user starts that flow.
             await client.send_message(
                 chat_id,
-                "📎 File received, but no tool is waiting for it. Tap <b>JPG → PDF</b> for images or <b>Rename File</b> to rename a file.",
+                "📎 File received, but no tool is waiting for it. Tap <b>JPG → PDF</b> for images, <b>Merge PDFs</b> for PDFs, or <b>Rename File</b> to rename a file.",
             )
             return
 
@@ -90,6 +90,9 @@ async def main() -> None:
     interrupted = state.mark_orphaned_jobs_interrupted()
     if interrupted:
         log.warning("Marked %s jobs interrupted because their working files were missing", len(interrupted))
+    recovered_merges = state.recover_merge_sessions_on_startup()
+    if recovered_merges:
+        log.warning("Recovered %s merge sessions interrupted during the previous run", recovered_merges)
 
     client.parse_mode = "html"
     client.add_event_handler(incoming_message, events.NewMessage(incoming=True))

@@ -60,14 +60,61 @@ class JsonFileStateTests(unittest.TestCase):
         self.assertEqual(session["proposed_name"], "renamed.pdf")
         state.record_rename(123, "source.pdf", "renamed.pdf", 42)
         state.record_pdf_success(123, 500)
-        self.assertEqual(state.user_usage(123), {"completed_pdfs": 1, "photos_processed": 500, "files_renamed": 1})
+        self.assertEqual(state.user_usage(123), {
+            "completed_pdfs": 1, "photos_processed": 500, "files_renamed": 1,
+            "merges_completed": 0, "merged_pages": 0,
+        })
         stats = state.overall_stats()
         self.assertEqual(stats["users"], 1)
         self.assertEqual(stats["pdfs"], 1)
         self.assertEqual(stats["photos"], 500)
         self.assertEqual(stats["renamed"], 1)
+        self.assertEqual(stats["merges"], 0)
         state.delete_rename_session(123)
         self.assertIsNone(state.get_rename_session(123))
+
+    def test_merge_session_collect_order_and_undo(self):
+        state.set_merge_session(77, 77, "collecting", folder="/tmp/merge_77")
+        self.assertTrue(state.add_merge_file(77, 30, "/tmp/merge_77/c.pdf", "c.pdf", 300, 3))
+        self.assertTrue(state.add_merge_file(77, 10, "/tmp/merge_77/a.pdf", "a.pdf", 100, 1))
+        self.assertTrue(state.add_merge_file(77, 20, "/tmp/merge_77/b.pdf", "b.pdf", 200, 2))
+        # Duplicate Telegram message IDs are ignored.
+        self.assertFalse(state.add_merge_file(77, 20, "/tmp/merge_77/dup.pdf", "dup.pdf", 999, 9))
+
+        files = state.list_merge_files(77)
+        self.assertEqual([f["message_id"] for f in files], [10, 20, 30])  # Telegram message order
+        self.assertEqual(state.count_merge_files(77), 3)
+        session = state.get_merge_session(77)
+        self.assertEqual(session["total_input_bytes"], 600)
+        self.assertEqual(session["total_pages"], 6)
+
+        removed = state.remove_last_merge_file(77)
+        self.assertEqual(removed["message_id"], 30)  # undo removes the last-sent PDF
+        self.assertEqual(state.count_merge_files(77), 2)
+        session = state.get_merge_session(77)
+        self.assertEqual(session["total_input_bytes"], 300)
+        self.assertEqual(session["total_pages"], 3)
+
+        state.clear_merge_files(77)
+        self.assertEqual(state.count_merge_files(77), 0)
+        state.delete_merge_session(77)
+        self.assertIsNone(state.get_merge_session(77))
+
+    def test_merge_processing_recovery_and_success_counters(self):
+        state.upsert_user(55, "merger", "Merger")
+        state.set_merge_session(55, 55, "processing", folder="/tmp/merge_55")
+        self.assertEqual(state.recover_merge_sessions_on_startup(), 1)
+        session = state.get_merge_session(55)
+        self.assertEqual(session["state"], "failed")
+        self.assertIn("restarted", session["error_text"])
+
+        state.record_merge_success(55, 42)
+        usage = state.user_usage(55)
+        self.assertEqual(usage["merges_completed"], 1)
+        self.assertEqual(usage["merged_pages"], 42)
+        stats = state.overall_stats()
+        self.assertEqual(stats["merges"], 1)
+        self.assertEqual(stats["merged_pages"], 42)
 
     def test_processing_job_recovery_and_orphan_detection(self):
         job_id = state.create_job(123, 123)

@@ -4,8 +4,9 @@ from telethon import Button
 
 def home_keyboard(is_admin: bool = False):
     rows = [
-        [Button.inline("📸 JPG → PDF", b"pdf:new"), Button.inline("✏️ Rename File", b"rename:start")],
-        [Button.inline("📊 My Usage", b"usage"), Button.inline("ℹ️ Help", b"help")],
+        [Button.inline("📸 JPG → PDF", b"pdf:new"), Button.inline("🔀 Merge PDFs", b"merge:start")],
+        [Button.inline("✏️ Rename File", b"rename:start"), Button.inline("📊 My Usage", b"usage")],
+        [Button.inline("ℹ️ Help", b"help")],
     ]
     if is_admin:
         rows.append([Button.inline("🛡️ Admin Panel", b"admin")])
@@ -23,6 +24,23 @@ def pdf_job_keyboard(status: str = "collecting"):
         return [
             [Button.inline("🔁 Retry PDF", b"pdf:retry"), Button.inline("↩️ Remove Last Photo", b"pdf:undo")],
             [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "processing":
+        return [[Button.inline("🏠 Home", b"menu:home")]]
+    return [[Button.inline("🏠 Home", b"menu:home")]]
+
+
+def merge_keyboard(status: str = "collecting"):
+    if status == "collecting":
+        return [
+            [Button.inline("✅ Merge & Send", b"merge:finish")],
+            [Button.inline("👀 View PDFs", b"merge:view"), Button.inline("↩️ Remove Last PDF", b"merge:undo")],
+            [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "failed":
+        return [
+            [Button.inline("🔁 Retry Merge", b"merge:retry"), Button.inline("↩️ Remove Last PDF", b"merge:undo")],
+            [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "processing":
         return [[Button.inline("🏠 Home", b"menu:home")]]

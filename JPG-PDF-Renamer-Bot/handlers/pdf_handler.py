@@ -4,17 +4,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-import time
 from pathlib import Path
 
 from telethon import Button
 
-from config import JOBS_DIR, MAX_IMAGES_PER_PDF, MAX_OUTPUT_SIZE_BYTES, PROGRESS_UPDATE_EVERY
+from config import JOBS_DIR, MAX_IMAGES_PER_PDF, MAX_OUTPUT_SIZE_BYTES
 from services import file_state as state
-from keyboards.menus import home_keyboard, pdf_job_keyboard
+from keyboards.menus import pdf_job_keyboard
 from services.pdf_service import create_pdf
 from services.inflight import wait_for_downloads
-from services.ui import edit_message_safe, human_size, pdf_dashboard_text
+from services.ui import (
+    UploadProgress,
+    answer_callback,
+    debounced_edit,
+    edit_message_safe,
+    human_size,
+    pdf_dashboard_text,
+    safe_html,
+)
 
 log = logging.getLogger(__name__)
 
@@ -69,16 +76,19 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
     operation = action.split(":", 1)[1]
 
     if operation == "new":
+        await answer_callback(event)
         await start_or_resume_job(client, event, user_id, chat_id)
         return True
 
     job = state.get_active_job(user_id)
     if not job:
+        await answer_callback(event, "No active PDF job.", alert=True)
         await event.edit("No active PDF job found. Start a new one below.", buttons=[[Button.inline("📸 Start JPG → PDF", b"pdf:new")], [Button.inline("🏠 Home", b"menu:home")]])
         return True
     job_id = int(job["job_id"])
 
     if operation == "view":
+        await answer_callback(event)
         photos = state.list_job_photos(job_id)
         first = photos[0]["original_name"] if photos else "—"
         last = photos[-1]["original_name"] if photos else "—"
@@ -88,22 +98,28 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
             f"🖼️ Collected photos: <b>{len(photos):,}</b>\n"
             f"📦 Total image size: <b>{human_size(int(job.get('total_input_bytes') or 0))}</b>\n"
             f"🔢 Page order: <b>Telegram message order</b>\n"
-            f"⬆️ First: <code>{_safe_html(first)}</code>\n"
-            f"⬇️ Last: <code>{_safe_html(last)}</code>"
+            f"⬆️ First: <code>{safe_html(first)}</code>\n"
+            f"⬇️ Last: <code>{safe_html(last)}</code>"
         )
         await event.edit(text, buttons=pdf_job_keyboard(job["status"]))
         state.update_job(job_id, status_message_id=int(event.message_id))
         return True
 
     if operation == "undo":
+        # Cheap pre-checks keep the toast instant; the lock re-checks afterwards.
+        if job["status"] not in {"collecting", "failed"}:
+            await answer_callback(event, "Photos can only be removed before processing.", alert=True)
+            return True
+        if state.count_job_photos(job_id) == 0:
+            await answer_callback(event, "There are no photos to remove.", alert=True)
+            return True
+        await answer_callback(event, "↩️ Removing last photo…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] not in {"collecting", "failed"}:
-                await event.answer("Photos can only be removed before processing.", alert=True)
                 return True
             removed = state.remove_last_photo(job_id)
             if not removed:
-                await event.answer("There are no photos to remove.", alert=True)
                 return True
             Path(removed["path"]).unlink(missing_ok=True)
             if job["status"] == "failed":
@@ -111,15 +127,17 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
                 if old_output:
                     Path(old_output).unlink(missing_ok=True)
                 state.update_job(job_id, status="collecting", output_path=None, error_text=None)
-            await event.answer("Last photo removed.")
             await refresh_job_status(client, job_id)
         return True
 
     if operation == "cancel":
+        if job["status"] not in {"collecting", "failed"}:
+            await answer_callback(event, "This job can no longer be cancelled from collection mode.", alert=True)
+            return True
+        await answer_callback(event, "🗑️ Cancelling job…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] not in {"collecting", "failed"}:
-                await event.answer("This job can no longer be cancelled from collection mode.", alert=True)
                 return True
             folder = _job_folder(job)
             shutil.rmtree(folder, ignore_errors=True)
@@ -132,16 +150,22 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
 
     if operation == "finish":
-        # Let photos that are still downloading land in the job first.
+        if job["status"] != "collecting":
+            await answer_callback(event, "This job is not ready to finish.", alert=True)
+            return True
+        if state.count_job_photos(job_id) == 0:
+            await answer_callback(event, "Send at least one image first.", alert=True)
+            return True
+        # Acknowledge first so the spinner dies instantly even while we wait for
+        # downloads that are still landing in the job.
+        await answer_callback(event, "⏳ Got it — building your PDF…")
         await wait_for_downloads(user_id)
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] != "collecting":
-                await event.answer("This job is not ready to finish.", alert=True)
                 return True
             count = state.count_job_photos(job_id)
             if count == 0:
-                await event.answer("Send at least one image first.", alert=True)
                 return True
             state.update_job(job_id, status="processing", status_message_id=int(event.message_id), error_text=None)
             try:
@@ -149,7 +173,7 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
                     "<b>⚙️ PDF JOB QUEUED</b>\n━━━━━━━━━━━━━━━━━━\n"
                     f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
                     f"🖼️ Images: <b>{count:,}</b>\n\n"
-                    "Preparing pages in Telegram message order, then creating and uploading one PDF…",
+                    "Arranging pages in Telegram message order, then creating and uploading one PDF…",
                     buttons=pdf_job_keyboard("processing"),
                 )
             except Exception:
@@ -159,14 +183,19 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
 
     if operation == "retry":
+        if job["status"] != "failed":
+            await answer_callback(event, "There is no failed job to retry.", alert=True)
+            return True
+        if state.count_job_photos(job_id) == 0:
+            await answer_callback(event, "No saved photos remain in this job.", alert=True)
+            return True
+        await answer_callback(event, "🔁 Retrying…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] != "failed":
-                await event.answer("There is no failed job to retry.", alert=True)
                 return True
             count = state.count_job_photos(job_id)
             if count == 0:
-                await event.answer("No saved photos remain in this job.", alert=True)
                 return True
             state.update_job(job_id, status="processing", status_message_id=int(event.message_id), error_text=None)
             try:
@@ -180,12 +209,9 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
             if job_id not in job_tasks or job_tasks[job_id].done():
                 job_tasks[job_id] = asyncio.create_task(process_pdf_job(client, job_id, job_tasks))
         return True
+
+    await answer_callback(event)
     return True
-
-
-def _safe_html(value: str) -> str:
-    import html
-    return html.escape(str(value)[:80])
 
 
 async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
@@ -208,10 +234,14 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
             await edit_message_safe(
                 client, int(job["chat_id"]), job.get("status_message_id"),
                 "<b>⚙️ BUILDING PDF</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"Job: <code>PDF-{job_id:04d}</code>\n"
+                f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
                 f"Validating and arranging <b>{image_count:,}</b> images in message order…",
                 pdf_job_keyboard("processing"),
             )
+            try:
+                await client.send_chat_action(int(job["chat_id"]), "typing")
+            except Exception:
+                pass
             paths = [row["path"] for row in photos]
             await asyncio.to_thread(create_pdf, paths, output_path, True)
 
@@ -224,30 +254,13 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
                 f"({human_size(MAX_OUTPUT_SIZE_BYTES)}). Remove some photos and retry."
             )
 
-        last_progress_edit = [0.0]
-        progress_tasks: list[asyncio.Task] = []
-
-        async def publish_progress(current: int, total: int) -> None:
-            if total <= 0:
-                return
-            percent = min(100, int(current * 100 / total))
-            await edit_message_safe(
-                client,
-                int(job["chat_id"]),
-                job.get("status_message_id"),
-                "<b>📤 UPLOADING PDF TO TELEGRAM</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
-                f"📦 Size: <b>{human_size(total)}</b>\n"
-                f"⬆️ Progress: <b>{percent}%</b>\n"
-                f"<code>{'█' * (percent // 5)}{'░' * (20 - percent // 5)}</code>",
-                pdf_job_keyboard("processing"),
-            )
-
-        def upload_callback(current: int, total: int) -> None:
-            now = time.monotonic()
-            if current >= total or now - last_progress_edit[0] >= 3:
-                last_progress_edit[0] = now
-                progress_tasks.append(asyncio.create_task(publish_progress(current, total)))
+        progress = UploadProgress(
+            client, int(job["chat_id"]), job.get("status_message_id"),
+            "UPLOADING PDF TO TELEGRAM",
+            f"🆔 Job: <code>PDF-{job_id:04d}</code> · 🖼️ <b>{image_count:,}</b> pages",
+            pdf_job_keyboard("processing"),
+        )
+        await progress.show(0, output_size, immediate=True)
 
         await client.send_file(
             int(job["chat_id"]),
@@ -260,10 +273,9 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
                 "🔢 Sorted by Telegram message order"
             ),
             force_document=True,
-            progress_callback=upload_callback,
+            progress_callback=progress.feed,
         )
-        if progress_tasks:
-            await asyncio.gather(*progress_tasks, return_exceptions=True)
+        await progress.close()
 
         state.update_job(job_id, status="completed", total_images=image_count, total_input_bytes=0, error_text=None)
         state.record_pdf_success(int(job["user_id"]), image_count)
