@@ -115,8 +115,8 @@ All three credentials (`API_ID`, `API_HASH`, and `BOT_TOKEN`) are required. Keep
 | `JOBS_DIR` | `/data/jobs` |
 | `TEMP_DIR` | `/data/temp` |
 | `STATE_PATH` | `/data/state.json` |
-| `MAX_FILE_SIZE_MB` | `2048` |
-| `MAX_OUTPUT_SIZE_MB` | `2000` |
+| `MAX_FILE_SIZE_MB` | `1945` (hard cap: 1.9 GB) |
+| `MAX_OUTPUT_SIZE_MB` | `1945` (hard cap: 1.9 GB) |
 | `MAX_IMAGES_PER_PDF` | `2000` |
 | `MAX_PDFS_PER_MERGE` | `100` |
 | `PROGRESS_UPDATE_EVERY` | `10` (legacy; collection updates are auto-coalesced now) |
@@ -155,9 +155,9 @@ Automated unit tests cover filename validation, PDF output, PDF merge/validation
 
 ## Size limits and caveats
 
-- The app defaults permit an individual input up to 2,048 MiB; this does **not** override Telegram's transfer rules or Railway's storage/CPU/RAM/timeout restrictions.
+- **Hard size cap: 1.9 GB (1,945 MiB).** Each individual input file (photo, PDF, rename file) and every output PDF/document must stay ≤ 1.9 GB. Environment variables can only lower these limits, never raise them.
 - The final PDF must fit `MAX_OUTPUT_SIZE_MB` and Telegram's applicable upload limit. The bot does not split an oversized PDF automatically.
-- A merged PDF must also fit `MAX_OUTPUT_SIZE_MB`; remove some PDFs and retry if the output would be too large.
+- A merged PDF must also fit `MAX_OUTPUT_SIZE_MB`; the bot refuses a merge up front when the combined PDF size would exceed the limit — remove some PDFs and retry.
 - 500+ images are collected in batches, but all input images and the output PDF need enough disk space during conversion.
 - Merging keeps each page exactly as-is (sizes and content); password-protected PDFs are rejected before merging.
 - The JSON file tracks metadata only; image/document bytes are held in ordinary files and removed after successful delivery/cancellation or scheduled cleanup.

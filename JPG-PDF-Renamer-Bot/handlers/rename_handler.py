@@ -58,7 +58,7 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
     if info["size_bytes"] and info["size_bytes"] > MAX_FILE_SIZE_BYTES:
         await client.send_message(
             chat_id,
-            f"⛔ File is {human_size(info['size_bytes'])}; the configured maximum is {human_size(MAX_FILE_SIZE_BYTES)}. Send a smaller file or raise MAX_FILE_SIZE_MB in Railway Variables.",
+            f"⛔ File is {human_size(info['size_bytes'])}; the maximum is {human_size(MAX_FILE_SIZE_BYTES)} (hard cap: 1.9 GB). Send a smaller file.",
             buttons=rename_cancel_keyboard(),
         )
         return True
@@ -83,7 +83,7 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
             destination.unlink(missing_ok=True)
             await client.send_message(
                 chat_id,
-                f"⛔ File is {human_size(actual_size)}; the configured maximum is {human_size(MAX_FILE_SIZE_BYTES)}.",
+                f"⛔ File is {human_size(actual_size)}; the maximum is {human_size(MAX_FILE_SIZE_BYTES)} (hard cap: 1.9 GB). Send a smaller file.",
                 buttons=rename_cancel_keyboard(),
             )
             return True

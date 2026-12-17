@@ -44,8 +44,17 @@ JOBS_DIR = Path(os.getenv("JOBS_DIR", str(DATA_DIR / "jobs"))).expanduser().reso
 TEMP_DIR = Path(os.getenv("TEMP_DIR", str(DATA_DIR / "temp"))).expanduser().resolve()
 STATE_PATH = Path(os.getenv("STATE_PATH", str(DATA_DIR / "state.json"))).expanduser().resolve()
 
-MAX_FILE_SIZE_MB = _positive_int("MAX_FILE_SIZE_MB", 2048)
-MAX_OUTPUT_SIZE_MB = _positive_int("MAX_OUTPUT_SIZE_MB", 2000)
+# Hard size ceiling: inputs and outputs must never exceed 1.9 GB (1,945 MiB).
+# Environment variables may lower these limits but can never raise them.
+HARD_MAX_SIZE_MB = 1945
+
+
+def _bounded_size(name: str, default: int) -> int:
+    return min(_positive_int(name, default), HARD_MAX_SIZE_MB)
+
+
+MAX_FILE_SIZE_MB = _bounded_size("MAX_FILE_SIZE_MB", HARD_MAX_SIZE_MB)
+MAX_OUTPUT_SIZE_MB = _bounded_size("MAX_OUTPUT_SIZE_MB", HARD_MAX_SIZE_MB)
 MAX_IMAGES_PER_PDF = _positive_int("MAX_IMAGES_PER_PDF", 2000)
 MAX_PDFS_PER_MERGE = _positive_int("MAX_PDFS_PER_MERGE", 100)
 PROGRESS_UPDATE_EVERY = _positive_int("PROGRESS_UPDATE_EVERY", 10)

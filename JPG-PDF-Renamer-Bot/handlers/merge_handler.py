@@ -344,6 +344,14 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
 
         # Reuse a previously completed output on retry (for example, if Telegram upload failed).
         if not output_path.is_file() or output_path.stat().st_size == 0:
+            # Fail fast: merged output ≈ combined input size, so refuse before
+            # doing heavy merge work that could never produce a valid result.
+            combined = int(session.get("total_input_bytes") or 0)
+            if combined > MAX_OUTPUT_SIZE_BYTES:
+                raise ValueError(
+                    f"Combined PDF size is {human_size(combined)} — the merged output would exceed the "
+                    f"{human_size(MAX_OUTPUT_SIZE_BYTES)} limit. Remove some PDFs (↩️ Remove Last PDF) and retry."
+                )
             await edit_message_safe(
                 client, int(session["chat_id"]), session.get("status_message_id"),
                 "<b>⚙️ MERGING PDFs</b>\n━━━━━━━━━━━━━━━━━━\n"
