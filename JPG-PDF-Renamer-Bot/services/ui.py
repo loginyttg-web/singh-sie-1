@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -324,14 +325,32 @@ def merge_dashboard_text(session: dict, file_count: int, input_bytes: int, total
 # ---------------------------------------------------------------------------
 
 
-def upload_progress_text(title: str, subtitle: str, current: int, total: int) -> str:
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes}m {seconds}s" if minutes < 60 else f"{minutes // 60}h {minutes % 60}m"
+
+
+def upload_progress_text(title: str, subtitle: str, current: int, total: int,
+                         speed_bytes_per_second: float = 0, eta_seconds: float | None = None) -> str:
     percent = percent_of(current, total)
+    downloading = title.upper().startswith("DOWNLOADING")
+    icon = "📥" if downloading else "📤"
+    verb = "Downloaded" if downloading else "Uploaded"
+    speed_line = "⏱️ Estimating speed…"
+    if speed_bytes_per_second > 0:
+        speed_line = f"⚡ Speed: <b>{human_size(speed_bytes_per_second)}/s</b>"
+        if eta_seconds is not None:
+            speed_line += f" · ⏳ ETA: <b>{_duration(eta_seconds)}</b>"
     return (
-        f"<b>📤 {html.escape(title)}</b>\n"
+        f"<b>{icon} {html.escape(title)}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{subtitle}\n"
         f"📦 Size: <b>{human_size(total)}</b>\n"
-        f"⬆️ Progress: <b>{percent}%</b> · <b>{human_size(current)}</b> / <b>{human_size(total)}</b>\n"
+        f"{icon} {verb}: <b>{percent}%</b> · <b>{human_size(current)}</b> / <b>{human_size(total)}</b>\n"
+        f"{speed_line}\n"
         f"{progress_bar(current, total, 20)}"
     )
 
@@ -353,10 +372,14 @@ class UploadProgress:
         self._subtitle = subtitle
         self._buttons = buttons
         self._delay = delay
+        self._started_at = time.monotonic()
         self._tasks: list[asyncio.Task] = []
 
     async def show(self, current: int, total: int, *, immediate: bool = False) -> None:
-        text = upload_progress_text(self._title, self._subtitle, current, total)
+        elapsed = max(0.25, time.monotonic() - self._started_at)
+        speed = current / elapsed
+        eta = max(0, total - current) / speed if speed > 0 else None
+        text = upload_progress_text(self._title, self._subtitle, current, total, speed, eta)
         await debounced_edit(self._client, self._chat_id, self._message_id, text,
                              self._buttons, immediate=immediate, delay=self._delay)
 

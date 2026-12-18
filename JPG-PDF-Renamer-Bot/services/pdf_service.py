@@ -28,9 +28,9 @@ def _normalise_image(source: Path, destination: Path) -> tuple[Path, int, int]:
         ):
             width, height = opened.size
             if width > 0 and height > 0:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, destination)
-                return destination, width, height
+                # Keep the original JPEG stream: it is already PDF-embeddable.
+                # Avoiding a second full-file copy saves both conversion time and disk I/O.
+                return source, width, height
         opened.seek(0)  # Animated formats use their first frame.
         image = ImageOps.exif_transpose(opened.copy())
         if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
@@ -126,14 +126,18 @@ def create_pdf(image_paths: list[str | Path], output_path: str | Path, a4: bool 
                 content_body = f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"endstream"
                 _pdf_object(handle, content_object, content_body, offsets)
 
-                jpeg_bytes = jpeg_path.read_bytes()
+                jpeg_size = jpeg_path.stat().st_size
+                offsets[image_object] = handle.tell()
+                handle.write(f"{image_object} 0 obj\n".encode("ascii"))
                 image_header = (
                     f"<< /Type /XObject /Subtype /Image /Width {image_width} /Height {image_height} "
                     f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
-                    f"/Length {len(jpeg_bytes)} >>\nstream\n"
+                    f"/Length {jpeg_size} >>\nstream\n"
                 ).encode("ascii")
-                image_body = image_header + jpeg_bytes + b"\nendstream"
-                _pdf_object(handle, image_object, image_body, offsets)
+                handle.write(image_header)
+                with jpeg_path.open("rb") as image_file:
+                    shutil.copyfileobj(image_file, handle, length=1024 * 1024)
+                handle.write(b"\nendstream\nendobj\n")
 
             xref_offset = handle.tell()
             handle.write(f"xref\n0 {object_count + 1}\n".encode("ascii"))
