@@ -25,6 +25,7 @@ from keyboards.menus import merge_keyboard
 from services.file_validation import message_file_info
 from services.pdf_merge_service import validate_pdf_file, merge_pdfs
 from services.inflight import downloading, wait_for_downloads
+from services.fast_transfer import download_media_fast
 from services.ui import (
     UploadProgress,
     answer_callback,
@@ -108,11 +109,33 @@ async def receive_merge_pdf(client, event, user_id: int, chat_id: int) -> bool:
     folder.mkdir(parents=True, exist_ok=True)
     destination = folder / f"msg_{int(event.message.id):010d}_{uuid.uuid4().hex[:8]}.pdf"
 
+    download_progress = None
+    if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+        status_message = await client.send_message(
+            chat_id,
+            "<b>📥 DOWNLOADING PDF TO BOT</b>\n"
+            f"📄 <code>{safe_html(info['original_name'], 100)}</code>\n"
+            "The file is transferring to the bot server; validation starts after download.",
+            buttons=merge_keyboard("collecting"),
+        )
+        download_progress = UploadProgress(
+            client, chat_id, status_message.id, "DOWNLOADING PDF TO BOT",
+            f"📄 <code>{safe_html(info['original_name'], 100)}</code>", merge_keyboard("collecting"),
+        )
+        await download_progress.show(0, int(info.get("size_bytes") or 0), immediate=True)
+
     try:
         # Keep the inflight counter active until the PDF is recorded in state, so
         # "Merge & Send" (wait_for_downloads) never misses a PDF still landing.
         async with downloading(user_id):
-            downloaded = await client.download_media(event.message, file=str(destination))
+            if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+                downloaded = await download_media_fast(
+                    client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
+                )
+            else:
+                downloaded = await client.download_media(event.message, file=str(destination))
+            if download_progress:
+                await download_progress.close()
             if not downloaded:
                 raise RuntimeError("Telegram did not return a downloaded PDF path.")
             downloaded_path = Path(str(downloaded))
@@ -125,6 +148,15 @@ async def receive_merge_pdf(client, event, user_id: int, chat_id: int) -> bool:
                     raise FileNotFoundError("Downloaded PDF file was not found.")
 
             actual_size = destination.stat().st_size
+            if download_progress:
+                await edit_message_safe(
+                    client, chat_id, status_message.id,
+                    "<b>🔎 VALIDATING DOWNLOADED PDF</b>\n"
+                    f"📄 <code>{safe_html(info['original_name'], 100)}</code>\n"
+                    f"📦 Stored: <b>{human_size(actual_size)}</b>\n"
+                    "Checking PDF structure, page count, and whether it is password-protected…",
+                    merge_keyboard("collecting"),
+                )
             if actual_size > MAX_FILE_SIZE_BYTES:
                 destination.unlink(missing_ok=True)
                 await client.send_message(chat_id, f"⛔ PDF exceeds configured limit ({human_size(actual_size)}). It was not added.", buttons=merge_keyboard("collecting"))
@@ -400,6 +432,7 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
                 "🔢 Order: as you sent them"
             ),
             force_document=True,
+            part_size_kb=512,
             progress_callback=progress.feed,
         )
         await progress.close()

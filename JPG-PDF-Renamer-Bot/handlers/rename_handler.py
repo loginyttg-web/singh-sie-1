@@ -17,7 +17,8 @@ from config import TEMP_DIR, MAX_FILE_SIZE_BYTES, ADMIN_IDS
 from services import file_state as state
 from keyboards.menus import home_keyboard, rename_cancel_keyboard, rename_confirm_keyboard
 from services.file_validation import message_file_info, safe_new_filename
-from services.ui import UploadProgress, answer_callback, human_size
+from services.ui import UploadProgress, answer_callback, edit_message_safe, human_size
+from services.fast_transfer import download_media_fast
 
 log = logging.getLogger(__name__)
 
@@ -66,8 +67,29 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
     extension = Path(info["original_name"]).suffix[:20]
     destination = TEMP_DIR / f"user_{user_id}" / f"rename_{uuid.uuid4().hex}{extension}"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    download_progress = None
+    if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+        status_message = await client.send_message(
+            chat_id,
+            "<b>📥 DOWNLOADING FILE TO BOT</b>\n"
+            f"📄 <code>{html.escape(info['original_name'][:100])}</code>\n"
+            "Telegram is transferring the file to the bot server; live speed and ETA follow below.",
+            buttons=rename_cancel_keyboard(),
+        )
+        download_progress = UploadProgress(
+            client, chat_id, status_message.id, "DOWNLOADING FILE TO BOT",
+            f"📄 <code>{html.escape(info['original_name'][:100])}</code>", rename_cancel_keyboard(),
+        )
+        await download_progress.show(0, int(info.get("size_bytes") or 0), immediate=True)
     try:
-        downloaded = await client.download_media(event.message, file=str(destination))
+        if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+            downloaded = await download_media_fast(
+                client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
+            )
+        else:
+            downloaded = await client.download_media(event.message, file=str(destination))
+        if download_progress:
+            await download_progress.close()
         if not downloaded:
             raise RuntimeError("Telegram did not return a downloaded file path.")
         downloaded_path = Path(str(downloaded))
@@ -79,6 +101,15 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
             else:
                 raise FileNotFoundError("Downloaded file was not found on disk.")
         actual_size = destination.stat().st_size
+        if download_progress:
+            await edit_message_safe(
+                client, chat_id, status_message.id,
+                "<b>✅ FILE DOWNLOADED TO BOT</b>\n"
+                f"📄 <code>{html.escape(info['original_name'][:100])}</code>\n"
+                f"📦 Stored on server: <b>{human_size(actual_size)}</b>\n"
+                "Next: waiting for the new filename; no conversion is needed for rename.",
+                rename_cancel_keyboard(),
+            )
         if actual_size > MAX_FILE_SIZE_BYTES:
             destination.unlink(missing_ok=True)
             await client.send_message(
@@ -220,6 +251,7 @@ async def _confirm_and_send(client, event, user_id: int, chat_id: int) -> bool:
                 f"📦 Size: <b>{human_size(target.stat().st_size)}</b>"
             ),
             force_document=True,
+            part_size_kb=512,
             progress_callback=progress.feed,
         )
         await progress.close()

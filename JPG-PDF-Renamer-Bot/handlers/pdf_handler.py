@@ -273,6 +273,7 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
                 "🔢 Sorted by Telegram message order"
             ),
             force_document=True,
+            part_size_kb=512,
             progress_callback=progress.feed,
         )
         await progress.close()

@@ -14,7 +14,8 @@ from services import file_state as state
 from services.inflight import downloading
 from keyboards.menus import home_keyboard, pdf_job_keyboard, merge_keyboard
 from services.file_validation import message_file_info, is_supported_image, is_pdf_file, validate_image_file
-from services.ui import human_size, pdf_dashboard_text, debounced_edit
+from services.ui import UploadProgress, human_size, pdf_dashboard_text, debounced_edit
+from services.fast_transfer import download_media_fast
 from handlers.rename_handler import receive_rename_file
 from handlers.merge_handler import receive_merge_pdf
 
@@ -120,10 +121,31 @@ async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_
         folder = Path(job.get("folder") or (JOBS_DIR / f"job_{job_id}"))
         folder.mkdir(parents=True, exist_ok=True)
         destination = folder / f"msg_{int(event.message.id):010d}_{uuid.uuid4().hex[:8]}{ext}"
+    download_progress = None
+    if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+        status_message = await client.send_message(
+            chat_id,
+            "<b>📥 DOWNLOADING IMAGE TO BOT</b>\n"
+            f"🖼️ <code>{html.escape(info['original_name'][:100])}</code>\n"
+            "Image processing begins after the file reaches the bot server.",
+            buttons=pdf_job_keyboard("collecting"),
+        )
+        download_progress = UploadProgress(
+            client, chat_id, status_message.id, "DOWNLOADING IMAGE TO BOT",
+            f"🖼️ <code>{html.escape(info['original_name'][:100])}</code>", pdf_job_keyboard("collecting"),
+        )
+        await download_progress.show(0, int(info.get("size_bytes") or 0), immediate=True)
     try:
         async with downloading(user_id):
             async with _DOWNLOAD_SLOTS:
-                downloaded = await client.download_media(event.message, file=str(destination))
+                if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
+                    downloaded = await download_media_fast(
+                        client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
+                    )
+                else:
+                    downloaded = await client.download_media(event.message, file=str(destination))
+            if download_progress:
+                await download_progress.close()
             if not downloaded:
                 raise RuntimeError("Telegram did not return a downloaded image path.")
             downloaded_path = Path(str(downloaded))
