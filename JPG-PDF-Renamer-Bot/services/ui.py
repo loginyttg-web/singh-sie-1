@@ -391,3 +391,18 @@ class UploadProgress:
     async def close(self) -> None:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+async def repost_status(client, chat_id: int, old_message_id: int | None, text: str, buttons=None) -> int:
+    """Send a fresh status message at the bottom of the chat and remove the previous one.
+
+    Editing an old message never moves it below newer messages, so progress is
+    reposted as a new message the user actually sees. Returns the new message id.
+    """
+    message = await client.send_message(chat_id, text, buttons=buttons, link_preview=False)
+    if old_message_id:
+        try:
+            await client.delete_messages(chat_id, [int(old_message_id)])
+        except Exception:
+            pass
+    return int(message.id)

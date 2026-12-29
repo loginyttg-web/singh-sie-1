@@ -56,6 +56,8 @@ def _bounded_size(name: str, default: int) -> int:
 MAX_FILE_SIZE_MB = _bounded_size("MAX_FILE_SIZE_MB", HARD_MAX_SIZE_MB)
 MAX_OUTPUT_SIZE_MB = _bounded_size("MAX_OUTPUT_SIZE_MB", HARD_MAX_SIZE_MB)
 MAX_IMAGES_PER_PDF = _positive_int("MAX_IMAGES_PER_PDF", 2000)
+# Heavy PDF/merge jobs running at the same time; extra jobs wait in a FIFO queue.
+MAX_CONCURRENT_JOBS = _positive_int("MAX_CONCURRENT_JOBS", 2)
 MAX_PDFS_PER_MERGE = _positive_int("MAX_PDFS_PER_MERGE", 100)
 PROGRESS_UPDATE_EVERY = _positive_int("PROGRESS_UPDATE_EVERY", 10)
 JOB_RETENTION_DAYS = _positive_int("JOB_RETENTION_DAYS", 7)

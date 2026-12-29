@@ -120,7 +120,7 @@ def get_active_job(user_id: int) -> dict[str, Any] | None:
         data = _load()
         jobs = [j for j in data["jobs"].values()
                 if int(j["user_id"]) == int(user_id)
-                and j["status"] in {"collecting", "processing", "failed"}]
+                and j["status"] in {"collecting", "processing", "failed", "naming"}]
         return dict(max(jobs, key=lambda j: int(j["job_id"]))) if jobs else None
 
 
@@ -152,7 +152,7 @@ def create_job(user_id: int, chat_id: int) -> int:
 
 def update_job(job_id: int, **fields: Any) -> None:
     allowed = {
-        "status", "folder", "output_path", "status_message_id", "total_images",
+        "status", "folder", "output_path", "status_message_id", "total_images", "pdf_name",
         "total_input_bytes", "error_text", "chat_id",
     }
     values = {k: v for k, v in fields.items() if k in allowed}
@@ -308,7 +308,7 @@ def delete_merge_session(user_id: int) -> None:
 
 
 def update_merge_session(user_id: int, **fields: Any) -> None:
-    allowed = {"state", "folder", "output_path", "status_message_id", "error_text", "chat_id"}
+    allowed = {"state", "folder", "output_path", "status_message_id", "error_text", "chat_id", "output_name"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if not values:
         return
@@ -503,7 +503,7 @@ def mark_orphaned_jobs_interrupted() -> list[dict[str, Any]]:
         data = _load()
         affected: list[dict[str, Any]] = []
         for job in data["jobs"].values():
-            if job.get("status") not in {"collecting", "processing", "failed"}:
+            if job.get("status") not in {"collecting", "processing", "failed", "naming"}:
                 continue
             folder = job.get("folder")
             if not folder or not Path(folder).exists():

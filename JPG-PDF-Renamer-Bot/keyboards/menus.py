@@ -16,8 +16,13 @@ def home_keyboard(is_admin: bool = False):
 def pdf_job_keyboard(status: str = "collecting"):
     if status == "collecting":
         return [
-            [Button.inline("✅ Finish & Create PDF", b"pdf:finish")],
+            [Button.inline("✅ Finish & Name PDF", b"pdf:finish")],
             [Button.inline("👀 View Job Details", b"pdf:view"), Button.inline("↩️ Remove Last Photo", b"pdf:undo")],
+            [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "naming":
+        return [
+            [Button.inline("⚡ Use Default Name", b"pdf:usedefault")],
             [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "failed":
@@ -26,15 +31,23 @@ def pdf_job_keyboard(status: str = "collecting"):
             [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "processing":
-        return [[Button.inline("🏠 Home", b"menu:home")]]
+        return [
+            [Button.inline("⏹ Stop", b"pdf:stop")],
+            [Button.inline("🏠 Home", b"menu:home")],
+        ]
     return [[Button.inline("🏠 Home", b"menu:home")]]
 
 
 def merge_keyboard(status: str = "collecting"):
     if status == "collecting":
         return [
-            [Button.inline("✅ Merge & Send", b"merge:finish")],
+            [Button.inline("✅ Name & Merge", b"merge:finish")],
             [Button.inline("👀 View PDFs", b"merge:view"), Button.inline("↩️ Remove Last PDF", b"merge:undo")],
+            [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
+        ]
+    if status == "naming":
+        return [
+            [Button.inline("⚡ Use Default Name", b"merge:usedefault")],
             [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "failed":
@@ -43,7 +56,10 @@ def merge_keyboard(status: str = "collecting"):
             [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "processing":
-        return [[Button.inline("🏠 Home", b"menu:home")]]
+        return [
+            [Button.inline("⏹ Stop", b"merge:stop")],
+            [Button.inline("🏠 Home", b"menu:home")],
+        ]
     return [[Button.inline("🏠 Home", b"menu:home")]]
 
 

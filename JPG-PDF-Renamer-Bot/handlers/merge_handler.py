@@ -22,11 +22,13 @@ from telethon import Button
 from config import JOBS_DIR, MAX_FILE_SIZE_BYTES, MAX_OUTPUT_SIZE_BYTES, MAX_PDFS_PER_MERGE
 from services import file_state as state
 from keyboards.menus import merge_keyboard
-from services.file_validation import message_file_info
+from services.file_validation import message_file_info, safe_new_filename
+from services.job_queue import queue_snapshot, run_queued
 from services.pdf_merge_service import validate_pdf_file, merge_pdfs
 from services.inflight import downloading, wait_for_downloads
 from services.fast_transfer import download_message_media
 from services.fast_upload import send_file_fast
+from services.ui import repost_status
 from services.ui import (
     UploadProgress,
     answer_callback,
@@ -273,13 +275,13 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         return True
 
     if operation == "cancel":
-        if session["state"] not in {"collecting", "failed"}:
+        if session["state"] not in {"collecting", "failed", "naming"}:
             await answer_callback(event, "This merge can no longer be cancelled from collection mode.", alert=True)
             return True
         await answer_callback(event, "🗑️ Cancelling merge…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
-            if not session or session["state"] not in {"collecting", "failed"}:
+            if not session or session["state"] not in {"collecting", "failed", "naming"}:
                 return True
             folder = _session_folder(session)
             shutil.rmtree(folder, ignore_errors=True)
@@ -297,30 +299,37 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         if state.count_merge_files(user_id) == 0:
             await answer_callback(event, "Send at least one PDF first.", alert=True)
             return True
-        # Acknowledge first so the spinner dies instantly even while we wait for
-        # PDFs that are still downloading.
-        await answer_callback(event, "⏳ Got it — merging your PDFs…")
+        # Ask the output name BEFORE merging, so the merge never has to be redone just to rename it.
+        await answer_callback(event, "✍️ Name please…")
         await wait_for_downloads(user_id)
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             session = state.get_merge_session(user_id)
             if not session or session["state"] != "collecting":
                 return True
-            count = state.count_merge_files(user_id)
-            if count == 0:
+            if state.count_merge_files(user_id) == 0:
                 return True
-            state.update_merge_session(user_id, state="processing", status_message_id=int(event.message_id), error_text=None)
-            try:
-                await event.edit(
-                    "<b>⚙️ MERGE QUEUED</b>\n━━━━━━━━━━━━━━━━━━\n"
-                    f"📄 PDFs: <b>{count:,}</b>\n\n"
-                    "Joining pages in the order you sent them, then uploading one PDF…",
-                    buttons=merge_keyboard("processing"),
-                )
-            except Exception:
-                log.exception("Could not edit merge start message for user %s", user_id)
-            task_key = f"merge_{user_id}"
-            if task_key not in job_tasks or job_tasks[task_key].done():
-                job_tasks[task_key] = asyncio.create_task(process_merge(client, user_id, job_tasks))
+            await ask_merge_name(client, user_id)
+        return True
+
+    if operation == "usedefault":
+        if session["state"] != "naming":
+            await answer_callback(event, "This merge is not waiting for a name.", alert=True)
+            return True
+        await answer_callback(event, "⏳ Merging your PDFs…")
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            session = state.get_merge_session(user_id)
+            if not session or session["state"] != "naming":
+                return True
+            await start_merge_processing(client, user_id, default_merge_stem(state.count_merge_files(user_id)), job_tasks)
+        return True
+
+    if operation == "stop":
+        task = job_tasks.get(f"merge_{user_id}")
+        if session["state"] != "processing" or task is None or task.done():
+            await answer_callback(event, "Nothing is running for this merge.", alert=True)
+            return True
+        await answer_callback(event, "⏹ Stopping…")
+        await stop_merge_job(client, user_id, job_tasks)
         return True
 
     if operation == "retry":
@@ -335,25 +344,100 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
             session = state.get_merge_session(user_id)
             if not session or session["state"] != "failed":
                 return True
-            count = state.count_merge_files(user_id)
-            if count == 0:
+            if state.count_merge_files(user_id) == 0:
                 return True
-            state.update_merge_session(user_id, state="processing", status_message_id=int(event.message_id), error_text=None)
-            try:
-                await event.edit(
-                    "<b>🔁 RETRYING MERGE</b>\n"
-                    f"📄 PDFs: <b>{count:,}</b>",
-                    buttons=merge_keyboard("processing"),
-                )
-            except Exception:
-                log.exception("Could not edit merge retry message for user %s", user_id)
-            task_key = f"merge_{user_id}"
-            if task_key not in job_tasks or job_tasks[task_key].done():
-                job_tasks[task_key] = asyncio.create_task(process_merge(client, user_id, job_tasks))
+            stem = session.get("output_name") or default_merge_stem(state.count_merge_files(user_id))
+            await start_merge_processing(client, user_id, stem, job_tasks)
         return True
 
     await answer_callback(event)
     return True
+
+
+def default_merge_stem(file_count: int) -> str:
+    return f"Merged-{file_count}-PDFs"
+
+
+async def ask_merge_name(client, user_id: int) -> None:
+    session = state.get_merge_session(user_id)
+    if not session:
+        return
+    count = state.count_merge_files(user_id)
+    state.update_merge_session(user_id, state="naming", error_text=None)
+    text = (
+        "<b>✍️ NAME YOUR MERGED PDF</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"📄 PDFs ready: <b>{count:,}</b>\n\n"
+        "Type the file name (without .pdf) and send it.\n"
+        "Example: <code>Final-Report</code>\n\n"
+        f"Or tap <b>Use Default Name</b> → <code>{default_merge_stem(count)}.pdf</code>"
+    )
+    msg_id = await repost_status(client, int(session["chat_id"]), session.get("status_message_id"), text, merge_keyboard("naming"))
+    state.update_merge_session(user_id, status_message_id=msg_id)
+
+
+async def receive_merge_name(client, event, user_id: int, chat_id: int, raw_text: str, user_locks, job_tasks) -> None:
+    """Handle the typed output name for a merge waiting in the 'naming' step."""
+    session = state.get_merge_session(user_id)
+    if not session or session["state"] != "naming":
+        return
+    try:
+        stem = Path(safe_new_filename(raw_text, "Merged.pdf")).stem.strip()[:120]
+    except ValueError as exc:
+        await client.send_message(
+            chat_id, f"⚠️ {safe_html(str(exc), 200)}\nSend a valid name, or tap Use Default Name.",
+            buttons=merge_keyboard("naming"),
+        )
+        return
+    async with user_locks.setdefault(user_id, asyncio.Lock()):
+        session = state.get_merge_session(user_id)
+        if not session or session["state"] != "naming":
+            return
+        await start_merge_processing(client, user_id, stem, job_tasks)
+
+
+async def start_merge_processing(client, user_id: int, stem: str, job_tasks: dict) -> None:
+    session = state.get_merge_session(user_id)
+    if not session:
+        return
+    count = state.count_merge_files(user_id)
+    state.update_merge_session(user_id, state="processing", output_name=stem, error_text=None)
+    running, waiting, limit = queue_snapshot()
+    if running < limit and waiting == 0:
+        queue_line = "▶️ Starting now"
+    else:
+        queue_line = f"⏳ Queue position <b>#{waiting + 1}</b> · {running} job(s) running"
+    text = (
+        "<b>⚙️ MERGE STARTED</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"📄 Name: <code>{safe_html(stem + '.pdf', 120)}</code>\n"
+        f"📄 PDFs: <b>{count:,}</b>\n"
+        f"{queue_line}\n\n"
+        "Joining pages in the order you sent them, then uploading one PDF…"
+    )
+    msg_id = await repost_status(client, int(session["chat_id"]), session.get("status_message_id"), text, merge_keyboard("processing"))
+    state.update_merge_session(user_id, status_message_id=msg_id)
+
+    task_key = f"merge_{user_id}"
+    if task_key not in job_tasks or job_tasks[task_key].done():
+        job_tasks[task_key] = asyncio.create_task(
+            run_queued(task_key, lambda: process_merge(client, user_id, job_tasks))
+        )
+
+
+async def stop_merge_job(client, user_id: int, job_tasks: dict) -> None:
+    task = job_tasks.get(f"merge_{user_id}")
+    if task and not task.done():
+        task.cancel()
+    state.update_merge_session(user_id, state="collecting", error_text=None)
+    session = state.get_merge_session(user_id)
+    if not session:
+        return
+    text = (
+        "<b>⏹ MERGE STOPPED</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"📄 PDFs kept: <b>{state.count_merge_files(user_id):,}</b>\n\n"
+        "Remove or add PDFs if needed, then tap <b>Name & Merge</b> again."
+    )
+    msg_id = await repost_status(client, int(session["chat_id"]), session.get("status_message_id"), text, merge_keyboard("collecting"))
+    state.update_merge_session(user_id, status_message_id=msg_id)
 
 
 async def process_merge(client, user_id: int, job_tasks: dict) -> None:
@@ -406,7 +490,8 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
             )
 
         # Send with a friendly filename: Merged-{n}-PDFs.pdf
-        send_path = folder / f"Merged-{file_count}-PDFs.pdf"
+        send_stem = session.get("output_name") or default_merge_stem(file_count)
+        send_path = folder / f"{send_stem}.pdf"
         if send_path != output_path:
             os.replace(output_path, send_path)
             output_path = send_path
@@ -450,6 +535,12 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
             "Your merged PDF is in the chat above. Temporary files have been cleaned up.",
             [[Button.inline("🔀 Merge More PDFs", b"merge:start"), Button.inline("🏠 Home", b"menu:home")]],
         )
+    except asyncio.CancelledError:
+        # Stopped by the user: drop the partial merged output; stop_merge_job restores collecting.
+        session = state.get_merge_session(user_id)
+        if session and session.get("output_path"):
+            Path(session["output_path"]).unlink(missing_ok=True)
+        raise
     except Exception as exc:
         log.exception("Merge failed for user %s", user_id)
         session = state.get_merge_session(user_id)
@@ -472,7 +563,7 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
 
 async def cancel_merge(client, user_id: int, chat_id: int, notify: bool = True) -> bool:
     session = state.get_merge_session(user_id)
-    if not session or session["state"] not in {"collecting", "failed"}:
+    if not session or session["state"] not in {"collecting", "failed", "naming"}:
         return False
     shutil.rmtree(_session_folder(session), ignore_errors=True)
     state.delete_merge_session(user_id)
