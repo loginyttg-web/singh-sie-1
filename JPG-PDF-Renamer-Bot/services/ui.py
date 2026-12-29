@@ -63,7 +63,7 @@ async def answer_callback(event, text: str | None = None, *, alert: bool = False
 # so updates are coalesced: at most one edit every _MIN_INTERVAL seconds per
 # message, always ending on the latest text (trailing edge).
 
-_MIN_INTERVAL = 1.2
+_MIN_INTERVAL = 0.9
 _LAST_TEXT: dict[tuple[int, int], str] = {}
 _BUTTONS_SIG: dict[tuple[int, int], tuple] = {}
 _EDITORS: dict[tuple[int, int], "DebouncedEditor"] = {}
@@ -364,7 +364,7 @@ class UploadProgress:
     """
 
     def __init__(self, client, chat_id: int, message_id: int | None, title: str,
-                 subtitle: str, buttons: Any = None, delay: float = 1.5) -> None:
+                 subtitle: str, buttons: Any = None, delay: float = 0.9) -> None:
         self._client = client
         self._chat_id = int(chat_id)
         self._message_id = message_id

@@ -89,7 +89,7 @@ def create_pdf(image_paths: list[str | Path], output_path: str | Path, a4: bool 
         except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
             raise ValueError(f"Could not read image {index} ({source.name}): {exc}") from exc
 
-    workers = max(1, min(4, os.cpu_count() or 1, len(sources)))
+    workers = max(1, min(8, os.cpu_count() or 1, len(sources)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         prepared = list(pool.map(_prepare, enumerate(sources, start=1)))  # keeps input order
 

@@ -15,7 +15,7 @@ from services.inflight import downloading
 from keyboards.menus import home_keyboard, pdf_job_keyboard, merge_keyboard
 from services.file_validation import message_file_info, is_supported_image, is_pdf_file, validate_image_file
 from services.ui import UploadProgress, human_size, pdf_dashboard_text, debounced_edit
-from services.fast_transfer import download_media_fast
+from services.fast_transfer import download_message_media
 from handlers.rename_handler import receive_rename_file
 from handlers.merge_handler import receive_merge_pdf
 
@@ -138,12 +138,10 @@ async def handle_incoming_media(client, event, user_id: int, chat_id: int, user_
     try:
         async with downloading(user_id):
             async with _DOWNLOAD_SLOTS:
-                if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
-                    downloaded = await download_media_fast(
-                        client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
-                    )
-                else:
-                    downloaded = await client.download_media(event.message, file=str(destination))
+                downloaded = await download_message_media(
+                    client, event.message, destination, int(info.get("size_bytes") or 0),
+                    download_progress.feed if download_progress else None,
+                )
             if download_progress:
                 await download_progress.close()
             if not downloaded:

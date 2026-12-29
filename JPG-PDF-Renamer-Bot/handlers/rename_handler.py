@@ -18,7 +18,8 @@ from services import file_state as state
 from keyboards.menus import home_keyboard, rename_cancel_keyboard, rename_confirm_keyboard
 from services.file_validation import message_file_info, safe_new_filename
 from services.ui import UploadProgress, answer_callback, edit_message_safe, human_size
-from services.fast_transfer import download_media_fast
+from services.fast_transfer import download_message_media
+from services.fast_upload import send_file_fast
 
 log = logging.getLogger(__name__)
 
@@ -82,12 +83,10 @@ async def receive_rename_file(client, event, user_id: int, chat_id: int) -> bool
         )
         await download_progress.show(0, int(info.get("size_bytes") or 0), immediate=True)
     try:
-        if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
-            downloaded = await download_media_fast(
-                client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
-            )
-        else:
-            downloaded = await client.download_media(event.message, file=str(destination))
+        downloaded = await download_message_media(
+            client, event.message, destination, int(info.get("size_bytes") or 0),
+            download_progress.feed if download_progress else None,
+        )
         if download_progress:
             await download_progress.close()
         if not downloaded:
@@ -242,9 +241,9 @@ async def _confirm_and_send(client, event, user_id: int, chat_id: int) -> bool:
         )
         await progress.show(0, target.stat().st_size, immediate=True)
 
-        await client.send_file(
-            chat_id,
-            str(target),
+        await send_file_fast(
+            client, chat_id,
+            target,
             caption=(
                 "✅ <b>FILE RENAMED SUCCESSFULLY</b>\n"
                 f"📄 <code>{html.escape(target.name[:180])}</code>\n"

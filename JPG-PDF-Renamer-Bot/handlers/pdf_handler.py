@@ -12,6 +12,7 @@ from config import JOBS_DIR, MAX_IMAGES_PER_PDF, MAX_OUTPUT_SIZE_BYTES
 from services import file_state as state
 from keyboards.menus import pdf_job_keyboard
 from services.pdf_service import create_pdf
+from services.fast_upload import send_file_fast
 from services.inflight import wait_for_downloads
 from services.ui import (
     UploadProgress,
@@ -262,9 +263,9 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
         )
         await progress.show(0, output_size, immediate=True)
 
-        await client.send_file(
-            int(job["chat_id"]),
-            str(output_path),
+        await send_file_fast(
+            client, int(job["chat_id"]),
+            output_path,
             caption=(
                 f"✅ <b>PDF CREATED SUCCESSFULLY</b>\n"
                 f"📄 Job: <code>PDF-{job_id:04d}</code>\n"

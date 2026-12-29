@@ -25,7 +25,8 @@ from keyboards.menus import merge_keyboard
 from services.file_validation import message_file_info
 from services.pdf_merge_service import validate_pdf_file, merge_pdfs
 from services.inflight import downloading, wait_for_downloads
-from services.fast_transfer import download_media_fast
+from services.fast_transfer import download_message_media
+from services.fast_upload import send_file_fast
 from services.ui import (
     UploadProgress,
     answer_callback,
@@ -128,12 +129,10 @@ async def receive_merge_pdf(client, event, user_id: int, chat_id: int) -> bool:
         # Keep the inflight counter active until the PDF is recorded in state, so
         # "Merge & Send" (wait_for_downloads) never misses a PDF still landing.
         async with downloading(user_id):
-            if int(info.get("size_bytes") or 0) >= 20 * 1024 * 1024:
-                downloaded = await download_media_fast(
-                    client, event.message, destination, int(info["size_bytes"]), download_progress.feed,
-                )
-            else:
-                downloaded = await client.download_media(event.message, file=str(destination))
+            downloaded = await download_message_media(
+                client, event.message, destination, int(info.get("size_bytes") or 0),
+                download_progress.feed if download_progress else None,
+            )
             if download_progress:
                 await download_progress.close()
             if not downloaded:
@@ -421,9 +420,9 @@ async def process_merge(client, user_id: int, job_tasks: dict) -> None:
         )
         await progress.show(0, output_size, immediate=True)
 
-        await client.send_file(
-            int(session["chat_id"]),
-            str(output_path),
+        await send_file_fast(
+            client, int(session["chat_id"]),
+            output_path,
             caption=(
                 "✅ <b>PDFs MERGED SUCCESSFULLY</b>\n"
                 f"📄 Source PDFs: <b>{file_count:,}</b>\n"
