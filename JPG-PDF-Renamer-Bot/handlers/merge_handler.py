@@ -223,6 +223,11 @@ async def handle_merge_callback(client, event, action: str, user_id: int, chat_i
         await event.edit("No active merge found. Start a new one below.", buttons=[[Button.inline("🔀 Start Merge PDFs", b"merge:start")], [Button.inline("🏠 Home", b"menu:home")]])
         return True
 
+    if operation == "refresh":
+        await answer_callback(event, "🔄 Updated")
+        await _show_merge(client, event, session, edit=True)
+        return True
+
     if operation == "view":
         await answer_callback(event)
         files = state.list_merge_files(user_id)

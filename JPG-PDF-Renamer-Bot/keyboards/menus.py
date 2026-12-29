@@ -17,7 +17,7 @@ def pdf_job_keyboard(status: str = "collecting"):
     if status == "collecting":
         return [
             [Button.inline("✅ Finish & Name PDF", b"pdf:finish")],
-            [Button.inline("👀 View Job Details", b"pdf:view"), Button.inline("↩️ Remove Last Photo", b"pdf:undo")],
+            [Button.inline("🔄 Refresh", b"pdf:refresh"), Button.inline("👀 Details", b"pdf:view"), Button.inline("↩️ Undo Last", b"pdf:undo")],
             [Button.inline("❌ Cancel Job", b"pdf:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "naming":
@@ -42,7 +42,7 @@ def merge_keyboard(status: str = "collecting"):
     if status == "collecting":
         return [
             [Button.inline("✅ Name & Merge", b"merge:finish")],
-            [Button.inline("👀 View PDFs", b"merge:view"), Button.inline("↩️ Remove Last PDF", b"merge:undo")],
+            [Button.inline("🔄 Refresh", b"merge:refresh"), Button.inline("👀 Details", b"merge:view"), Button.inline("↩️ Undo Last", b"merge:undo")],
             [Button.inline("❌ Cancel Merge", b"merge:cancel"), Button.inline("🏠 Home", b"menu:home")],
         ]
     if status == "naming":

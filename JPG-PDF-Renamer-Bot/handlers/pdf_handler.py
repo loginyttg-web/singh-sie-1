@@ -91,6 +91,12 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
     job_id = int(job["job_id"])
 
+    if operation == "refresh":
+        # Re-render the dashboard in place with the latest counts and size.
+        await answer_callback(event, "🔄 Updated")
+        await _show_job(client, event, job, edit=True)
+        return True
+
     if operation == "view":
         await answer_callback(event)
         photos = state.list_job_photos(job_id)
