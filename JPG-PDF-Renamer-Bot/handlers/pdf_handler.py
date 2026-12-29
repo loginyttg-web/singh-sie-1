@@ -9,9 +9,12 @@ from pathlib import Path
 from telethon import Button
 
 from config import JOBS_DIR, MAX_IMAGES_PER_PDF, MAX_OUTPUT_SIZE_BYTES
+from services.file_validation import safe_new_filename
+from services.job_queue import queue_snapshot, run_queued
 from services import file_state as state
 from keyboards.menus import pdf_job_keyboard
 from services.pdf_service import create_pdf
+from services.fast_upload import send_file_fast
 from services.inflight import wait_for_downloads
 from services.ui import (
     UploadProgress,
@@ -20,6 +23,7 @@ from services.ui import (
     edit_message_safe,
     human_size,
     pdf_dashboard_text,
+    repost_status,
     safe_html,
 )
 
@@ -87,6 +91,12 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
     job_id = int(job["job_id"])
 
+    if operation == "refresh":
+        # Re-render the dashboard in place with the latest counts and size.
+        await answer_callback(event, "🔄 Updated")
+        await _show_job(client, event, job, edit=True)
+        return True
+
     if operation == "view":
         await answer_callback(event)
         photos = state.list_job_photos(job_id)
@@ -131,13 +141,13 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         return True
 
     if operation == "cancel":
-        if job["status"] not in {"collecting", "failed"}:
+        if job["status"] not in {"collecting", "failed", "naming"}:
             await answer_callback(event, "This job can no longer be cancelled from collection mode.", alert=True)
             return True
         await answer_callback(event, "🗑️ Cancelling job…")
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
-            if not job or job["status"] not in {"collecting", "failed"}:
+            if not job or job["status"] not in {"collecting", "failed", "naming"}:
                 return True
             folder = _job_folder(job)
             shutil.rmtree(folder, ignore_errors=True)
@@ -156,30 +166,37 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
         if state.count_job_photos(job_id) == 0:
             await answer_callback(event, "Send at least one image first.", alert=True)
             return True
-        # Acknowledge first so the spinner dies instantly even while we wait for
-        # downloads that are still landing in the job.
-        await answer_callback(event, "⏳ Got it — building your PDF…")
+        # Ask for the file name BEFORE any heavy work, so the PDF is never rebuilt just to rename it.
+        await answer_callback(event, "✍️ Name please…")
         await wait_for_downloads(user_id)
         async with user_locks.setdefault(user_id, asyncio.Lock()):
             job = state.get_job(job_id, user_id)
             if not job or job["status"] != "collecting":
                 return True
-            count = state.count_job_photos(job_id)
-            if count == 0:
+            if state.count_job_photos(job_id) == 0:
                 return True
-            state.update_job(job_id, status="processing", status_message_id=int(event.message_id), error_text=None)
-            try:
-                await event.edit(
-                    "<b>⚙️ PDF JOB QUEUED</b>\n━━━━━━━━━━━━━━━━━━\n"
-                    f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
-                    f"🖼️ Images: <b>{count:,}</b>\n\n"
-                    "Arranging pages in Telegram message order, then creating and uploading one PDF…",
-                    buttons=pdf_job_keyboard("processing"),
-                )
-            except Exception:
-                log.exception("Could not edit PDF start message for job %s", job_id)
-            if job_id not in job_tasks or job_tasks[job_id].done():
-                job_tasks[job_id] = asyncio.create_task(process_pdf_job(client, job_id, job_tasks))
+            await ask_pdf_name(client, job_id)
+        return True
+
+    if operation == "usedefault":
+        if job["status"] != "naming":
+            await answer_callback(event, "This job is not waiting for a name.", alert=True)
+            return True
+        await answer_callback(event, "⏳ Building your PDF…")
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            job = state.get_job(job_id, user_id)
+            if not job or job["status"] != "naming":
+                return True
+            await start_pdf_processing(client, job_id, default_pdf_stem(job_id), job_tasks)
+        return True
+
+    if operation == "stop":
+        task = job_tasks.get(job_id)
+        if job["status"] != "processing" or task is None or task.done():
+            await answer_callback(event, "Nothing is running for this job.", alert=True)
+            return True
+        await answer_callback(event, "⏹ Stopping…")
+        await stop_pdf_job(client, job_id, job_tasks)
         return True
 
     if operation == "retry":
@@ -194,24 +211,108 @@ async def handle_pdf_callback(client, event, action: str, user_id: int, chat_id:
             job = state.get_job(job_id, user_id)
             if not job or job["status"] != "failed":
                 return True
-            count = state.count_job_photos(job_id)
-            if count == 0:
+            if state.count_job_photos(job_id) == 0:
                 return True
-            state.update_job(job_id, status="processing", status_message_id=int(event.message_id), error_text=None)
-            try:
-                await event.edit(
-                    "<b>🔁 RETRYING PDF JOB</b>\n"
-                    f"Job: <code>PDF-{job_id:04d}</code> · Photos: <b>{count:,}</b>",
-                    buttons=pdf_job_keyboard("processing"),
-                )
-            except Exception:
-                log.exception("Could not edit PDF retry message for job %s", job_id)
-            if job_id not in job_tasks or job_tasks[job_id].done():
-                job_tasks[job_id] = asyncio.create_task(process_pdf_job(client, job_id, job_tasks))
+            await start_pdf_processing(client, job_id, job.get("pdf_name") or default_pdf_stem(job_id), job_tasks)
         return True
 
     await answer_callback(event)
     return True
+
+
+def default_pdf_stem(job_id: int) -> str:
+    return f"PDF-{job_id:04d}"
+
+
+async def ask_pdf_name(client, job_id: int) -> None:
+    job = state.get_job(job_id)
+    if not job:
+        return
+    state.update_job(job_id, status="naming", error_text=None)
+    count = state.count_job_photos(job_id)
+    text = (
+        "<b>✍️ NAME YOUR PDF</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"🖼️ Images ready: <b>{count:,}</b>\n\n"
+        "Type the file name (without .pdf) and send it.\n"
+        "Example: <code>Invoice-Jan</code>\n\n"
+        f"Or tap <b>Use Default Name</b> → <code>{default_pdf_stem(job_id)}.pdf</code>"
+    )
+    msg_id = await repost_status(client, int(job["chat_id"]), job.get("status_message_id"), text, pdf_job_keyboard("naming"))
+    state.update_job(job_id, status_message_id=msg_id)
+
+
+async def receive_pdf_name(client, event, user_id: int, chat_id: int, raw_text: str, user_locks, job_tasks) -> None:
+    """Handle the typed file name for a job waiting in the 'naming' step."""
+    job = state.get_active_job(user_id)
+    if not job or job["status"] != "naming":
+        return
+    try:
+        stem = Path(safe_new_filename(raw_text, "PDF.pdf")).stem.strip()[:120]
+    except ValueError as exc:
+        await client.send_message(
+            chat_id, f"⚠️ {safe_html(str(exc), 200)}\nSend a valid name, or tap Use Default Name.",
+            buttons=pdf_job_keyboard("naming"),
+        )
+        return
+    async with user_locks.setdefault(user_id, asyncio.Lock()):
+        job = state.get_job(int(job["job_id"]), user_id)
+        if not job or job["status"] != "naming":
+            return
+        await start_pdf_processing(client, int(job["job_id"]), stem, job_tasks)
+
+
+async def start_pdf_processing(client, job_id: int, stem: str, job_tasks: dict) -> None:
+    """Set the final name, post a fresh progress message at the bottom, and queue the build."""
+    job = state.get_job(job_id)
+    if not job:
+        return
+    folder = _job_folder(job)
+    folder.mkdir(parents=True, exist_ok=True)
+    output = folder / f"{stem}.pdf"
+    previous = job.get("output_path")
+    if previous and Path(previous) != output:
+        Path(previous).unlink(missing_ok=True)
+    state.update_job(job_id, status="processing", pdf_name=stem, output_path=str(output), error_text=None)
+
+    running, waiting, limit = queue_snapshot()
+    if running < limit and waiting == 0:
+        queue_line = "▶️ Starting now"
+    else:
+        queue_line = f"⏳ Queue position <b>#{waiting + 1}</b> · {running} job(s) running"
+    text = (
+        "<b>⚙️ PDF JOB STARTED</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
+        f"📄 Name: <code>{safe_html(stem + '.pdf', 120)}</code>\n"
+        f"🖼️ Images: <b>{state.count_job_photos(job_id):,}</b>\n"
+        f"{queue_line}\n\n"
+        "Arranging pages in order, then creating and uploading one PDF…"
+    )
+    msg_id = await repost_status(client, int(job["chat_id"]), job.get("status_message_id"), text, pdf_job_keyboard("processing"))
+    state.update_job(job_id, status_message_id=msg_id)
+
+    if job_id not in job_tasks or job_tasks[job_id].done():
+        job_tasks[job_id] = asyncio.create_task(
+            run_queued(f"pdf_{job_id}", lambda: process_pdf_job(client, job_id, job_tasks))
+        )
+
+
+async def stop_pdf_job(client, job_id: int, job_tasks: dict) -> None:
+    """Cancel a running/queued build. Photos are kept so the user can finish again."""
+    task = job_tasks.get(job_id)
+    if task and not task.done():
+        task.cancel()
+    state.update_job(job_id, status="collecting", error_text=None)
+    job = state.get_job(job_id)
+    if not job:
+        return
+    text = (
+        "<b>⏹ PDF JOB STOPPED</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 Job: <code>PDF-{job_id:04d}</code>\n"
+        f"🖼️ Photos kept: <b>{state.count_job_photos(job_id):,}</b>\n\n"
+        "Add/remove photos if needed, then tap <b>Finish & Name PDF</b> again."
+    )
+    msg_id = await repost_status(client, int(job["chat_id"]), job.get("status_message_id"), text, pdf_job_keyboard("collecting"))
+    state.update_job(job_id, status_message_id=msg_id)
 
 
 async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
@@ -262,9 +363,9 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
         )
         await progress.show(0, output_size, immediate=True)
 
-        await client.send_file(
-            int(job["chat_id"]),
-            str(output_path),
+        await send_file_fast(
+            client, int(job["chat_id"]),
+            output_path,
             caption=(
                 f"✅ <b>PDF CREATED SUCCESSFULLY</b>\n"
                 f"📄 Job: <code>PDF-{job_id:04d}</code>\n"
@@ -293,6 +394,12 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
             "Your PDF is in the chat above. Temporary job images have been cleaned up.",
             [[Button.inline("📸 Create Another PDF", b"pdf:new"), Button.inline("🏠 Home", b"menu:home")]],
         )
+    except asyncio.CancelledError:
+        # Stopped by the user: drop the partial output. stop_pdf_job restores the collecting state.
+        job = state.get_job(job_id)
+        if job and job.get("output_path"):
+            Path(job["output_path"]).unlink(missing_ok=True)
+        raise
     except Exception as exc:
         log.exception("PDF job %s failed", job_id)
         job = state.get_job(job_id)
@@ -314,7 +421,7 @@ async def process_pdf_job(client, job_id: int, job_tasks: dict) -> None:
 
 async def cancel_collecting_job(client, user_id: int, chat_id: int, notify: bool = True) -> bool:
     job = state.get_active_job(user_id)
-    if not job or job["status"] not in {"collecting", "failed"}:
+    if not job or job["status"] not in {"collecting", "failed", "naming"}:
         return False
     job_id = int(job["job_id"])
     shutil.rmtree(_job_folder(job), ignore_errors=True)

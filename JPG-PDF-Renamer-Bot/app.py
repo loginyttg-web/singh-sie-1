@@ -12,6 +12,8 @@ from services import file_state as state
 from handlers.start import handle_command
 from handlers.media_handler import handle_incoming_media
 from handlers.rename_handler import receive_new_name
+from handlers.pdf_handler import receive_pdf_name
+from handlers.merge_handler import receive_merge_name
 from handlers.callback_handler import handle_callback
 
 logging.basicConfig(
@@ -56,6 +58,17 @@ async def incoming_message(event) -> None:
                 "📎 File received, but no tool is waiting for it. Tap <b>JPG → PDF</b> for images, <b>Merge PDFs</b> for PDFs, or <b>Rename File</b> to rename a file.",
             )
             return
+
+        # Typed output names for PDF jobs / merges come before the rename flow.
+        if text:
+            naming_job = state.get_active_job(user_id)
+            if naming_job and naming_job["status"] == "naming":
+                await receive_pdf_name(client, event, user_id, chat_id, text, user_locks, job_tasks)
+                return
+            naming_merge = state.get_merge_session(user_id)
+            if naming_merge and naming_merge["state"] == "naming":
+                await receive_merge_name(client, event, user_id, chat_id, text, user_locks, job_tasks)
+                return
 
         session = state.get_rename_session(user_id)
         if session and session["state"] in {"waiting_name", "confirming"} and text:

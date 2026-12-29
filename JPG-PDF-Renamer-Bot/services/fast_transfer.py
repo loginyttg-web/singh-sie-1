@@ -7,13 +7,18 @@ part to its correct offset, while preserving the same progress callback shape.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 from pathlib import Path
 from typing import Callable
 
 _CHUNK_SIZE = 512 * 1024  # Telegram's maximum media part size.
-_WORKERS = 4
+_WORKERS = 6
+# Files at/above this size use the parallel path; smaller ones use Telethon's simple download.
+FAST_MIN_BYTES = 1 * 1024 * 1024
+
+log = logging.getLogger(__name__)
 
 
 async def download_media_fast(client, message, destination: str | Path, file_size: int,
@@ -70,3 +75,21 @@ async def download_media_fast(client, message, destination: str | Path, file_siz
     if completed != total_parts:
         raise IOError(f"Parallel download was incomplete: expected {total_parts} parts, got {completed}.")
     return str(path)
+
+
+async def download_message_media(client, message, destination: str | Path, file_size: int | None,
+                                 progress_callback: Callable[[int, int], object] | None = None) -> str:
+    """Download media with the parallel path when worthwhile, falling back to Telethon.
+
+    Returns the path of the downloaded file. Any parallel failure falls back to
+    ``client.download_media`` so a transient MTProto error never loses the file.
+    """
+    path = Path(destination)
+    if file_size and file_size >= FAST_MIN_BYTES:
+        try:
+            return await download_media_fast(client, message, path, int(file_size), progress_callback)
+        except Exception:
+            log.warning("Parallel download failed; falling back to standard download.", exc_info=True)
+            path.unlink(missing_ok=True)
+    result = await client.download_media(message, file=str(path))
+    return str(result) if result else ""

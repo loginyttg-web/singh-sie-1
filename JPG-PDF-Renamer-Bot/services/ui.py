@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from config import MAX_IMAGES_PER_PDF, MAX_PDFS_PER_MERGE
+from services import file_state as state
+from services.job_queue import queue_snapshot
 from keyboards.menus import home_keyboard
 
 log = logging.getLogger(__name__)
@@ -63,7 +65,7 @@ async def answer_callback(event, text: str | None = None, *, alert: bool = False
 # so updates are coalesced: at most one edit every _MIN_INTERVAL seconds per
 # message, always ending on the latest text (trailing edge).
 
-_MIN_INTERVAL = 1.2
+_MIN_INTERVAL = 0.9
 _LAST_TEXT: dict[tuple[int, int], str] = {}
 _BUTTONS_SIG: dict[tuple[int, int], tuple] = {}
 _EDITORS: dict[tuple[int, int], "DebouncedEditor"] = {}
@@ -180,7 +182,7 @@ async def edit_message_safe(client, chat_id: int, message_id: int | None, text: 
 
 async def show_home(client, chat_id: int, user_id: int, first_name: str | None, edit_message_id: int | None = None, admin_ids=frozenset()):
     buttons = home_keyboard(user_id in admin_ids)
-    text = home_text(first_name)
+    text = home_text(first_name, user_id)
     if edit_message_id and await edit_message_safe(client, chat_id, edit_message_id, text, buttons):
         return edit_message_id
     message = await client.send_message(chat_id, text, buttons=buttons, link_preview=False)
@@ -192,12 +194,42 @@ async def show_home(client, chat_id: int, user_id: int, first_name: str | None, 
 # ---------------------------------------------------------------------------
 
 
-def home_text(first_name: str | None = None) -> str:
+_JOB_LABELS = {
+    "collecting": "collecting photos",
+    "naming": "waiting for a file name",
+    "processing": "building PDF",
+    "failed": "failed · retry available",
+}
+
+
+def active_status_block(user_id: int | None) -> str:
+    """Short live summary of this user's running work and the shared queue."""
+    if not user_id:
+        return ""
+    lines = []
+    job = state.get_active_job(int(user_id))
+    if job:
+        label = _JOB_LABELS.get(job["status"], job["status"])
+        lines.append(f"📸 PDF-{int(job['job_id']):04d} · <b>{label}</b>")
+    merge = state.get_merge_session(int(user_id))
+    if merge and merge.get("state") in {"collecting", "naming", "processing", "failed"}:
+        label = {"collecting": "collecting PDFs", "naming": "waiting for a file name",
+                 "processing": "merging", "failed": "failed · retry available"}[merge["state"]]
+        lines.append(f"🔀 Merge · <b>{label}</b>")
+    if not lines:
+        return ""
+    running, waiting, limit = queue_snapshot()
+    lines.append(f"⚙️ Server: {running}/{limit} busy · {waiting} waiting")
+    return "━━ <b>YOUR ACTIVE WORK</b> ━━\n" + "\n".join(lines) + "\n\n"
+
+
+def home_text(first_name: str | None = None, user_id: int | None = None) -> str:
     name = html.escape((first_name or "there").strip()[:60])
     return (
         "<b>🧰 FILE TOOLS BOT</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"Hello, <b>{name}</b>! Pick a tool below 👇\n\n"
+        + active_status_block(user_id) +
         "📸 <b>JPG → PDF</b>\n"
         "Send photos in batches → get one ordered PDF.\n\n"
         "🔀 <b>Merge PDFs</b>\n"
@@ -364,7 +396,7 @@ class UploadProgress:
     """
 
     def __init__(self, client, chat_id: int, message_id: int | None, title: str,
-                 subtitle: str, buttons: Any = None, delay: float = 1.5) -> None:
+                 subtitle: str, buttons: Any = None, delay: float = 0.9) -> None:
         self._client = client
         self._chat_id = int(chat_id)
         self._message_id = message_id
@@ -391,3 +423,18 @@ class UploadProgress:
     async def close(self) -> None:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+async def repost_status(client, chat_id: int, old_message_id: int | None, text: str, buttons=None) -> int:
+    """Send a fresh status message at the bottom of the chat and remove the previous one.
+
+    Editing an old message never moves it below newer messages, so progress is
+    reposted as a new message the user actually sees. Returns the new message id.
+    """
+    message = await client.send_message(chat_id, text, buttons=buttons, link_preview=False)
+    if old_message_id:
+        try:
+            await client.delete_messages(chat_id, [int(old_message_id)])
+        except Exception:
+            pass
+    return int(message.id)
